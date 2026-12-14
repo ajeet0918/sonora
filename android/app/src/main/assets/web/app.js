@@ -123,6 +123,7 @@ function loadCurrent() {
   tintFromArt(s.art);
   closeLyrics();
   $('#btn-like').classList.toggle('liked', state.liked.some(x => x.id === s.id));
+  $('#fs-like-btn').classList.toggle('liked', state.liked.some(x => x.id === s.id));
   if (!state.history[0] || state.history[0].id !== s.id) {
     state.history = [s, ...state.history.filter(x => x.id !== s.id)].slice(0, 40);
     saveStorage();
@@ -169,7 +170,15 @@ audio.addEventListener('error', () => { if (state.queue[state.index]) toast('Str
 function syncPlayIcons() {
   $('#ic-play').classList.toggle('hidden', state.playing);
   $('#ic-pause').classList.toggle('hidden', !state.playing);
+  $('#fs-ic-play').classList.toggle('hidden', state.playing);
+  $('#fs-ic-pause').classList.toggle('hidden', !state.playing);
 }
+/* fullscreen controls mirror the player bar */
+$('#fs-play').addEventListener('click', () => $('#btn-play').click());
+$('#fs-prev').addEventListener('click', () => $('#btn-prev').click());
+$('#fs-next').addEventListener('click', () => $('#btn-next').click());
+$('#fs-shuffle').addEventListener('click', () => $('#btn-shuffle').click());
+$('#fs-like-btn').addEventListener('click', () => $('#btn-like').click());
 
 /* progress scrubbing */
 function scrubSetup(el) {
@@ -190,6 +199,7 @@ function like(song) {
   else { state.liked.unshift(song); toast('Added to Liked Songs'); }
   saveStorage();
   $('#btn-like').classList.toggle('liked', state.liked.some(x => x.id === (state.queue[state.index] || {}).id));
+  $('#fs-like-btn').classList.toggle('liked', state.liked.some(x => x.id === (state.queue[state.index] || {}).id));
 }
 $('#btn-like').addEventListener('click', () => state.queue[state.index] && like(state.queue[state.index]));
 
@@ -523,7 +533,7 @@ $('#btn-play').addEventListener('click', () => {
 });
 $('#btn-next').addEventListener('click', () => next(true));
 $('#btn-prev').addEventListener('click', prev);
-$('#btn-shuffle').addEventListener('click', e => { state.shuffle = !state.shuffle; e.currentTarget.classList.toggle('on', state.shuffle); toast(state.shuffle ? 'Shuffle on' : 'Shuffle off'); });
+$('#btn-shuffle').addEventListener('click', e => { state.shuffle = !state.shuffle; e.currentTarget.classList.toggle('on', state.shuffle); $('#fs-shuffle').classList.toggle('on', state.shuffle); toast(state.shuffle ? 'Shuffle on' : 'Shuffle off'); });
 $('#btn-repeat').addEventListener('click', e => {
   state.repeat = { off: 'all', all: 'one', one: 'off' }[state.repeat];
   e.currentTarget.classList.toggle('on', state.repeat !== 'off');
@@ -532,6 +542,9 @@ $('#btn-repeat').addEventListener('click', e => {
 $('#volume').addEventListener('input', e => { audio.volume = +e.target.value; if (audio.volume > 0) state.lastVolume = audio.volume; });
 $('#btn-mute').addEventListener('click', () => { const v = audio.volume; audio.volume = v > 0 ? 0 : state.lastVolume; $('#volume').value = audio.volume; });
 $('#expand-player').addEventListener('click', () => $('#fullscreen').classList.add('open'));
+$('#player').addEventListener('click', e => {
+  if (innerWidth <= 900 && !e.target.closest('button')) $('#fullscreen').classList.add('open');
+});
 $('#fs-close').addEventListener('click', closeFull);
 document.addEventListener('keydown', e => {
   if (e.target.tagName === 'INPUT') return;
