@@ -103,6 +103,11 @@
     <div class="progress big" id="progress-fs"><div class="progress-fill" id="progress-fill-fs"><span class="prog-knob"></span></div></div>
     <div class="fs-times"><span id="t-cur-fs">0:00</span><span id="t-dur-fs">0:00</span></div>
   </div>
+  <button class="icon-btn fs-lyrics-btn" id="fs-lyrics-btn" title="Lyrics"><svg viewBox="0 0 24 24"><path d="M4 5h16M4 10h11M4 15h16M4 20h11" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round"/></svg></button>
+  <div class="fs-lyrics" id="fs-lyrics" aria-hidden="true">
+    <div class="ly-head"><span>Lyrics</span><button class="icon-btn" id="ly-close"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round"/></svg></button></div>
+    <div class="ly-body" id="ly-body"></div>
+  </div>
 </div>
 
 <audio id="audio"></audio>

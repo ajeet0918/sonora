@@ -121,6 +121,7 @@ function loadCurrent() {
   $('#p-art').src = s.art;
   $('#fs-art').src = s.art;
   tintFromArt(s.art);
+  closeLyrics();
   $('#btn-like').classList.toggle('liked', state.liked.some(x => x.id === s.id));
   if (!state.history[0] || state.history[0].id !== s.id) {
     state.history = [s, ...state.history.filter(x => x.id !== s.id)].slice(0, 40);
@@ -531,14 +532,51 @@ $('#btn-repeat').addEventListener('click', e => {
 $('#volume').addEventListener('input', e => { audio.volume = +e.target.value; if (audio.volume > 0) state.lastVolume = audio.volume; });
 $('#btn-mute').addEventListener('click', () => { const v = audio.volume; audio.volume = v > 0 ? 0 : state.lastVolume; $('#volume').value = audio.volume; });
 $('#expand-player').addEventListener('click', () => $('#fullscreen').classList.add('open'));
-$('#fs-close').addEventListener('click', () => $('#fullscreen').classList.remove('open'));
+$('#fs-close').addEventListener('click', closeFull);
 document.addEventListener('keydown', e => {
   if (e.target.tagName === 'INPUT') return;
   if (e.code === 'Space') { e.preventDefault(); $('#btn-play').click(); }
   if (e.code === 'ArrowRight') next(true);
   if (e.code === 'ArrowLeft') prev();
-  if (e.code === 'Escape') $('#fullscreen').classList.remove('open');
+  if (e.code === 'Escape') closeFull();
 });
+
+/* ---------- lyrics ---------- */
+const lyricCache = {};
+function closeFull() {
+  $('#fs-lyrics').classList.remove('open');
+  $('#fullscreen').classList.remove('open', 'ly-open');
+  $('#fs-lyrics-btn').classList.remove('on');
+}
+function closeLyrics() {
+  $('#fs-lyrics').classList.remove('open');
+  $('#fullscreen').classList.remove('ly-open');
+  $('#fs-lyrics-btn').classList.remove('on');
+}
+function renderLyrics(text) {
+  const body = $('#ly-body');
+  if (!text) { body.innerHTML = '<div class="ly-status">No lyrics found for this track.</div>'; return; }
+  body.innerHTML = text.split(/\n+/).map(l => l.trim()).filter(Boolean)
+    .map(l => `<p class="ly-line">${l.replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]))}</p>`).join('');
+  body.scrollTop = 0;
+}
+$('#fs-lyrics-btn').addEventListener('click', async () => {
+  const panel = $('#fs-lyrics');
+  if (panel.classList.contains('open')) return closeLyrics();
+  panel.classList.add('open');
+  $('#fullscreen').classList.add('ly-open');
+  $('#fs-lyrics-btn').classList.add('on');
+  const s = state.queue[state.index];
+  if (!s) return;
+  if (lyricCache[s.id] !== undefined) return renderLyrics(lyricCache[s.id]);
+  $('#ly-body').innerHTML = '<div class="ly-status">Loading lyrics…</div>';
+  try {
+    const j = await api(`/api/lyrics?t=${encodeURIComponent(s.title)}&a=${encodeURIComponent(s.artist)}`);
+    lyricCache[s.id] = j.lyrics || '';
+  } catch { lyricCache[s.id] = ''; }
+  renderLyrics(lyricCache[s.id]);
+});
+$('#ly-close').addEventListener('click', closeLyrics);
 
 /* ---------- boot ---------- */
 audio.volume = 0.9;

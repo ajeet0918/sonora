@@ -8,6 +8,7 @@ with a YouTube (yt-dlp) fallback on desktop. No accounts, no ads, no npm depende
 ## Features
 - Spotify-style home shelves, quick-pick tiles, artist circles, genre & language browse
 - Search with live suggestions, likes, playlists, queue, fullscreen now-playing
+- Lyrics panel in the fullscreen player (lyrics.ovh)
 - Artwork-driven ambient colours, 320 kbps streams, range/seek support
 - Data (likes, playlists, history) stored locally in the browser
 

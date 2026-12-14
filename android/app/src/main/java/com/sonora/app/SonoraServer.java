@@ -34,10 +34,11 @@ public class SonoraServer extends NanoHTTPD {
     @Override
     public Response serve(IHTTPSession session) {
         String path = session.getUri();
-        Map<String, String> q = session.getParams();
+        Map<String, String> q = session.getParms();
         try {
             if ("/api/search".equals(path)) return json(search(q.getOrDefault("q", ""), q.getOrDefault("page", "1")));
             if ("/api/suggest".equals(path)) return json(suggest(q.getOrDefault("q", "")));
+            if ("/api/lyrics".equals(path)) return json(lyrics(q.getOrDefault("t", ""), q.getOrDefault("a", "")));
             if ("/api/home".equals(path)) return json(home());
             if (path != null && path.startsWith("/api/stream/")) return stream(session);
             return asset(path);
@@ -113,8 +114,9 @@ public class SonoraServer extends NanoHTTPD {
             }
         } else if (res instanceof JSONObject) {
             JSONObject o = (JSONObject) res;
-            for (String k : o.keySet()) {
-                Object v = o.opt(k);
+            java.util.Iterator<String> it = o.keys();
+            while (it.hasNext()) {
+                Object v = o.opt(it.next());
                 if (v instanceof JSONObject) {
                     JSONObject s = normSong((JSONObject) v);
                     if (s != null) out.put(s);
@@ -150,6 +152,30 @@ public class SonoraServer extends NanoHTTPD {
         return new JSONObject();
     }
 
+    private JSONObject lyrics(String t, String a) {
+        // Saavn's lyrics endpoints are dead; lyrics.ovh is free
+        String[][] variants = { { t, a }, { cleanTitle(t), cleanTitle(a) } };
+        for (String[] v : variants) {
+            if (v[0] == null || v[0].isEmpty()) continue;
+            try {
+                String url = "https://api.lyrics.ovh/v1/" + enc(v[1]) + "/" + enc(v[0]);
+                String l = new JSONObject(httpGet(url)).optString("lyrics", "").trim();
+                if (!l.isEmpty()) return new JSONObject().put("lyrics", l);
+            } catch (Exception ignored) { }
+        }
+        try { return new JSONObject().put("lyrics", ""); } catch (Exception e) { return null; }
+    }
+
+    private static String cleanTitle(String s) {
+        if (s == null) return "";
+        return s.replaceAll("(?i)\\s*[\\(\\[][^\\)\\]]*(lyric|video|from|theme|remake|version|reprise)[^\\)\\]][\\)\\]]", "")
+                .replaceAll("(?i)\\s*[-–]\\s*(original|title).*$", "").trim();
+    }
+
+    private static String enc(String s) throws Exception {
+        return java.net.URLEncoder.encode(s == null ? "" : s, "UTF-8").replace("+", "%20");
+    }
+
     /* ---------- media ---------- */
     static String decryptMediaUrl(String enc) {
         try {
@@ -164,37 +190,88 @@ public class SonoraServer extends NanoHTTPD {
         }
     }
 
+    private static HttpURLConnection open(String url) throws Exception {
+        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+        c.setRequestProperty("Referer", "https://www.jiosaavn.com/");
+        return c;
+    }
+
     private Response stream(IHTTPSession session) {
-        Map<String, String> q = session.getParams();
-        String enc = q.get("e");
+        String enc = session.getParms().get("e");
         String target = enc == null ? null : decryptMediaUrl(enc);
         if (target == null) return newFixedLengthResponse(Response.Status.NOT_FOUND, "application/json", "{\"error\":\"unplayable\"}");
         try {
-            HttpURLConnection c = (HttpURLConnection) new URL(target).openConnection();
-            c.setRequestProperty("Referer", "https://www.jiosaavn.com/");
+            long total = -1;
+            HttpURLConnection probe = open(target);
+            probe.setRequestProperty("Range", "bytes=0-1");
+            if (probe.getResponseCode() == 206) {
+                String cr = probe.getHeaderField("Content-Range");
+                if (cr != null && cr.lastIndexOf('/') > 0) {
+                    try { total = Long.parseLong(cr.substring(cr.lastIndexOf('/') + 1).trim()); } catch (NumberFormatException ignored) { }
+                }
+            }
+            probe.disconnect();
+
+            if (total <= 0) { // upstream ignores ranges: relay whole body (chunked)
+                HttpURLConnection c = open(target);
+                int code = c.getResponseCode();
+                Response r = new RelayResponse(code, "OK", "audio/mp4", code < 400 ? c.getInputStream() : c.getErrorStream(), -1);
+                r.addHeader("Accept-Ranges", "bytes");
+                return r;
+            }
+
+            long start = 0, end = total - 1;
             String range = session.getHeaders().get("range");
-            if (range != null) c.setRequestProperty("Range", range);
-            int code = c.getResponseCode();
-            InputStream in = code < 400 ? c.getInputStream() : c.getErrorStream();
-            Response r = new ChunkedResponse(code == 416 ? 502 : code, "audio/mp4", in);
-            r.addHeader("Accept-Ranges", "bytes");
-            String cr = c.getHeaderField("Content-Range");
-            if (cr != null) r.addHeader("Content-Range", cr);
+            if (range != null && range.startsWith("bytes=")) {
+                String spec = range.substring(6).split(",")[0].trim();
+                int dash = spec.indexOf('-');
+                if (dash >= 0) {
+                    String a = spec.substring(0, dash), b = spec.substring(dash + 1);
+                    if (a.isEmpty() && !b.isEmpty()) {
+                        start = Math.max(0, total - Long.parseLong(b));
+                    } else {
+                        if (!a.isEmpty()) start = Long.parseLong(a);
+                        if (!b.isEmpty()) end = Long.parseLong(b);
+                    }
+                }
+            }
+            if (start >= total || end >= total) {
+                Response r = newFixedLengthResponse(Response.Status.OK, "audio/mp4",
+                        new java.io.ByteArrayInputStream(new byte[0]), 0);
+                r.setStatus(new StatusLine(416, "Range Not Satisfiable"));
+                r.addHeader("Content-Range", "bytes */" + total);
+                return r;
+            }
+
+            HttpURLConnection c = open(target);
+            c.setRequestProperty("Range", "bytes=" + start + "-" + end);
+            if (c.getResponseCode() >= 400) {
+                c.disconnect();
+                return newFixedLengthResponse(Response.Status.INTERNAL_ERROR, "text/plain", "stream failed");
+            }
             String cl = c.getHeaderField("Content-Length");
-            if (cl != null) r.addHeader("Content-Length", cl);
+            long len = cl != null ? Long.parseLong(cl) : (end - start + 1);
+            Response r = new RelayResponse(206, "Partial Content", "audio/mp4", c.getInputStream(), len);
+            r.addHeader("Content-Range", "bytes " + start + "-" + (start + len - 1) + "/" + total);
+            r.addHeader("Accept-Ranges", "bytes");
             return r;
         } catch (Exception e) {
             return newFixedLengthResponse(Response.Status.INTERNAL_ERROR, "text/plain", "stream failed");
         }
     }
 
-    /** Passes upstream status through (NanoHTTPD's default constructor forces 200). */
-    private static class ChunkedResponse extends Response {
-        ChunkedResponse(int status, String mime, InputStream in) {
-            super();
-            setStatus(Response.Status.lookup(status) != null ? Response.Status.lookup(status) : Response.Status.OK);
-            setMime(mime);
-            sendBody(in);
+    /** NanoHTTPD's Status enum lacks 206/416, but Response accepts any IStatus. */
+    private static class StatusLine implements Response.IStatus {
+        private final int code; private final String desc;
+        StatusLine(int code, String desc) { this.code = code; this.desc = desc; }
+        @Override public String getDescription() { return desc; }
+        @Override public int getRequestStatus() { return code; }
+    }
+
+    private static class RelayResponse extends Response {
+        RelayResponse(int code, String desc, String mime, InputStream in, long len) {
+            super(new StatusLine(code, desc), mime, in, len);
+            if (len < 0) setChunkedTransfer(true);
         }
     }
 

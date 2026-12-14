@@ -81,6 +81,25 @@ async function apiSuggest(q) {
   return { suggestions: [...new Set(rows.map(t => decodeEntities(t.title)).filter(Boolean))].slice(0, 8) };
 }
 
+async function apiLyrics(t, a) {
+  if (!t) return { lyrics: '' };
+  // Saavn's lyrics endpoints are dead; lyrics.ovh is free and covers most tracks
+  const clean = s => (s || '')
+    .replace(/\s*[([][^)\]]*(lyric|video|from|theme|remake|version|reprise)[^)\]]*[)\]]/gi, '')
+    .replace(/\s*[-–]\s*(original|title).*$/i, '').trim();
+  const variants = [[t, a], [clean(t), clean(a)]];
+  for (const [tt, aa] of variants) {
+    if (!tt) continue;
+    try {
+      const r = await fetch(`https://api.lyrics.ovh/v1/${encodeURIComponent(aa || '')}/${encodeURIComponent(tt)}`);
+      const j = await r.json().catch(() => ({}));
+      const lyrics = (j.lyrics || '').trim();
+      if (lyrics) return { lyrics };
+    } catch { /* try next variant */ }
+  }
+  return { lyrics: '' };
+}
+
 async function apiHome() {
   const j = await saavnCall({
     __call: 'recommendation.gethomepage', _format: 'json', _marker: 0, api_version: 4, ctx: 'web6dot0',
@@ -255,6 +274,7 @@ const server = http.createServer(async (req, res) => {
   try {
     if (u.pathname === '/api/search') return json(res, await apiSearch(u.searchParams.get('q') || '', u.searchParams.get('page') || 1));
     if (u.pathname === '/api/suggest') return json(res, await apiSuggest(u.searchParams.get('q') || ''));
+    if (u.pathname === '/api/lyrics') return json(res, await apiLyrics(u.searchParams.get('t') || '', u.searchParams.get('a') || ''));
     if (u.pathname === '/api/home') return json(res, await apiHome());
     if (u.pathname === '/api/playlist') return json(res, await apiPlaylist(u.searchParams.get('id') || ''));
     if (u.pathname === '/api/artist') return json(res, await apiArtistSongs(u.searchParams.get('id') || '', u.searchParams.get('page') || 1));
