@@ -753,33 +753,35 @@ function karaokeTick(force) {
   const t = audio.currentTime;
   let idx = -1;
   for (let i = 0; i < lyLines.length; i++) if (lyLines[i].t <= t + 0.25) idx = i;
-  if (idx === lyActive && !force) return;
   const els = body.querySelectorAll('.ly-line');
-  if (lyActive >= 0 && els[lyActive]) {
-    els[lyActive].classList.remove('on');
-    els[lyActive].style.removeProperty('--p');
-    els[lyActive].querySelectorAll('.ly-w').forEach(w => w.classList.remove('now'));
+  if (idx !== lyActive) {
+    if (lyActive >= 0 && els[lyActive]) {
+      els[lyActive].classList.remove('on');
+      els[lyActive].style.removeProperty('--p');
+      els[lyActive].querySelectorAll('.ly-w').forEach(w => w.classList.remove('now', 'past'));
+    }
+    lyActive = idx;
+    if (idx >= 0) {
+      els[idx].classList.add('on');
+      if (prefs.autoScroll)
+        body.scrollTo({ top: Math.max(0, els[idx].offsetTop - body.clientHeight * 0.38), behavior: 'smooth' });
+    }
   }
-  lyActive = idx;
   if (idx < 0) return;
-  const el = els[idx];
-  el.classList.add('on');
   if (lyLines[idx].words) {
-    const ws = el.querySelectorAll('.ly-w');
+    const ws = els[idx].querySelectorAll('.ly-w');
     ws.forEach((w, i) => {
       const wt = lyLines[idx].words[i].t;
-      w.classList.toggle('past', t >= wt + 0.05);
-      w.classList.toggle('now', t >= wt && t < (lyLines[idx].words[i + 1] ? lyLines[idx].words[i + 1].t : lyLines[idx].words[i].t + 0.6));
+      const end = lyLines[idx].words[i + 1] ? lyLines[idx].words[i + 1].t : wt + 0.6;
+      w.classList.toggle('past', t >= end);
+      w.classList.toggle('now', t >= wt && t < end);
     });
   } else {
     const nt = lyLines[idx + 1] ? lyLines[idx + 1].t : lyLines[idx].t + 4;
-    el.style.setProperty('--p', Math.min(100, Math.max(0, (t - lyLines[idx].t) / Math.max(0.4, nt - lyLines[idx].t) * 100)) + '%');
-  }
-  if (prefs.autoScroll) {
-    body.scrollTo({ top: Math.max(0, el.offsetTop - body.clientHeight * 0.38), behavior: force ? 'auto' : 'smooth' });
+    els[idx].style.setProperty('--p', Math.min(100, Math.max(0, (t - lyLines[idx].t) / Math.max(0.4, nt - lyLines[idx].t) * 100)) + '%');
   }
 }
-setInterval(() => { if ($('#fs-lyrics').classList.contains('open')) karaokeTick(); }, 250);
+setInterval(() => { if ($('#fs-lyrics').classList.contains('open')) karaokeTick(); }, 120);
 $('#fs-lyrics-btn').addEventListener('click', async () => {
   const panel = $('#fs-lyrics');
   if (panel.classList.contains('open')) return closeLyrics();
@@ -794,6 +796,11 @@ $('#fs-lyrics-btn').addEventListener('click', async () => {
   if (panel.classList.contains('open') && state.queue[state.index] === s) renderLyrics(lyricCache[s.id]);
 });
 $('#ly-close').addEventListener('click', closeLyrics);
+/* tapping the artwork toggles lyrics — every platform */
+$('.fs-art-wrap').addEventListener('click', () => {
+  if ($('#fs-lyrics').classList.contains('open')) closeLyrics();
+  else $('#fs-lyrics-btn').click();
+});
 
 /* ---------- settings ---------- */
 function showSettings() {

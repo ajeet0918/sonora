@@ -432,8 +432,8 @@ input[type=range]::-webkit-slider-thumb { -webkit-appearance: none; width: 12px;
   .queue-panel { top: 8px; bottom: calc(var(--player-h) + var(--nav-h) + 14px); right: -110vw; width: calc(100vw - 16px); max-width: 380px; border-radius: 18px; transition: right .3s; }
   .queue-panel.open { right: 8px; }
 
-  /* fullscreen now playing */
-  .fullscreen { justify-content: flex-start; padding: 54px 22px 24px; gap: 20px; }
+  /* fullscreen now playing — vertically balanced, tap art for lyrics */
+  .fullscreen { justify-content: center; padding: 66px 22px 24px; gap: 22px; }
   .fs-handle { display: block; position: absolute; top: 12px; left: 50%; transform: translateX(-50%); width: 44px; height: 5px; border-radius: 99px; background: rgba(255,255,255,.3); z-index: 2; }
   .fs-close { top: 16px; left: 14px; }
   .fs-art-wrap { width: min(72vw, 380px); }
@@ -464,11 +464,12 @@ input[type=range]::-webkit-slider-thumb { -webkit-appearance: none; width: 12px;
 .ly-line { margin: 0 0 18px; color: rgba(255,255,255,.3); filter: blur(.35px); opacity: .85;
   transition: color .35s, opacity .35s, filter .35s, transform .35s; transform-origin: left center; }
 .ly-line.on { color: #fff; filter: none; opacity: 1; transform: scale(1.045); font-weight: 800; }
-.ly-line.fill.on { background: linear-gradient(90deg, #fff var(--p, 0%), rgba(255,255,255,.32) var(--p, 0%));
+.ly-line.fill.on { background: linear-gradient(90deg, #a78bfa 0%, #ff4d8d var(--p, 0%), rgba(255,255,255,.30) var(--p, 0%));
   -webkit-background-clip: text; background-clip: text; -webkit-text-fill-color: transparent; }
-.ly-w { transition: color .18s, text-shadow .18s; }
+.ly-w { transition: color .12s, text-shadow .12s; }
 .ly-w.past { color: #fff; }
-.ly-w.now { color: #fff; text-shadow: 0 0 16px var(--fs-color, #ff4d8d), 0 0 34px var(--fs-color, #ff4d8d); }
+.ly-w.now { color: #ff4d8d; text-shadow: 0 0 14px rgba(255,77,141,.85), 0 0 32px rgba(139,92,246,.55); }
+.fs-art-wrap { cursor: pointer; }
 .ly-note { font-size: 12px; font-weight: 500; color: rgba(255,255,255,.4); margin: 0 0 14px; }
 .ly-pad { height: 34vh; }
 
