@@ -5,6 +5,17 @@ with a YouTube (yt-dlp) fallback on desktop. No accounts, no ads, no npm depende
 
 ![Sonora home](docs/screenshot.png)
 
+## Download
+
+| Platform | Get it |
+|---|---|
+| **Android** | **[Download Sonora-v1.0.apk](https://github.com/ajeet0918/sonora/raw/main/Sonora-v1.0.apk)** — tap the link on the phone, install directly (allow "unknown sources"). No server, no PC needed. |
+| **Windows** | [Download ZIP](https://github.com/ajeet0918/sonora/archive/refs/heads/main.zip), unzip, double-click `sonora.bat` |
+| **Linux** | `git clone https://github.com/ajeet0918/sonora.git && cd sonora && ./sonora.sh` |
+| **macOS** | `git clone https://github.com/ajeet0918/sonora.git && cd sonora && npm start`, then open http://localhost:8569 |
+
+Desktop needs [Node.js](https://nodejs.org) ≥ 18; the APK is fully standalone.
+
 ## Features
 - Spotify-style home shelves, quick-pick tiles, artist circles, genre & language browse
 - Search with live suggestions, likes, playlists, queue, fullscreen now-playing
@@ -25,9 +36,9 @@ Desktop launchers:
 - **Windows:** double-click `sonora.bat` (needs Node.js; opens Edge app window)
 
 ## Android
-`Sonora-v1.0.apk` in Releases (or `android/` folder). The APK embeds the whole
-backend natively (NanoHTTPD + JioSaavn), so it works standalone on the phone —
-no server needed. Install directly (allow "unknown sources").
+[`Sonora-v1.0.apk`](https://github.com/ajeet0918/sonora/raw/main/Sonora-v1.0.apk) in the repo root (source in `android/`).
+The APK embeds the whole backend natively (NanoHTTPD + JioSaavn + lyrics), so it
+works standalone on the phone — no server needed. Install directly (allow "unknown sources").
 
 Build it yourself:
 
@@ -42,6 +53,7 @@ gradle wrapper            # once
 |---|---|
 | `/api/search`, `/api/suggest` | `jiosaavn.com/api.php` (`search.getResults`, `autocomplete.get`) |
 | `/api/stream/:id?e=` | DES-ECB-decrypted `encrypted_media_url` upgraded to `_320.mp4`, proxied with Range support |
+| `/api/lyrics?t=&a=` | `api.lyrics.ovh` (free lyrics database) |
 | fallback | `yt-dlp` resolves YouTube audio (desktop only) |
 
 Licensed under MIT. Not affiliated with Spotify, JioSaavn or YouTube.
