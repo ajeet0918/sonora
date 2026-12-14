@@ -7,6 +7,7 @@ import android.webkit.WebViewClient;
 
 public class MainActivity extends Activity {
     private SonoraServer server;
+    private WebView web;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -17,13 +18,22 @@ public class MainActivity extends Activity {
         } catch (Exception e) {
             throw new RuntimeException("Sonora server failed to start", e);
         }
-        WebView web = new WebView(this);
+        web = new WebView(this);
         web.getSettings().setJavaScriptEnabled(true);
         web.getSettings().setDomStorageEnabled(true);
         web.getSettings().setMediaPlaybackRequiresUserGesture(false);
         web.setWebViewClient(new WebViewClient());
         web.loadUrl("http://127.0.0.1:" + SonoraServer.PORT + "/");
         setContentView(web);
+    }
+
+    @Override
+    public void onBackPressed() {
+        // back closes the fullscreen player first; only a second press leaves the app
+        web.evaluateJavascript(
+                "(function(){var f=document.getElementById('fullscreen');"
+                        + "if(f&&f.classList.contains('open')){closeFull();return '1';}return '';})()",
+                value -> { if (!"\"1\"".equals(value)) finish(); });
     }
 
     @Override

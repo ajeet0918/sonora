@@ -281,9 +281,16 @@ public class SonoraServer extends NanoHTTPD {
         if (rel.contains("..")) return newFixedLengthResponse(Response.Status.NOT_FOUND, "text/plain", "not found");
         try {
             InputStream in = assets.open("web/" + rel);
-            String mime = rel.endsWith(".html") ? "text/html" : rel.endsWith(".js") ? "text/javascript"
-                    : rel.endsWith(".css") ? "text/css" : rel.endsWith(".svg") ? "image/svg+xml" : "application/octet-stream";
-            Response r = newFixedLengthResponse(Response.Status.OK, mime, in, in.available());
+            java.io.ByteArrayOutputStream buf = new java.io.ByteArrayOutputStream();
+            byte[] tmp = new byte[16384];
+            int n;
+            while ((n = in.read(tmp)) > 0) buf.write(tmp, 0, n);
+            in.close();
+            byte[] body = buf.toByteArray();
+            String mime = rel.endsWith(".html") ? "text/html; charset=utf-8" : rel.endsWith(".js") ? "text/javascript; charset=utf-8"
+                    : rel.endsWith(".css") ? "text/css; charset=utf-8" : rel.endsWith(".svg") ? "image/svg+xml"
+                    : rel.endsWith(".png") ? "image/png" : "application/octet-stream";
+            Response r = newFixedLengthResponse(Response.Status.OK, mime, new java.io.ByteArrayInputStream(body), body.length);
             r.addHeader("Access-Control-Allow-Origin", "*");
             return r;
         } catch (Exception e) {
@@ -292,8 +299,8 @@ public class SonoraServer extends NanoHTTPD {
     }
 
     private Response json(JSONObject o) {
-        Response r = newFixedLengthResponse(o.toString());
-        r.addHeader("Content-Type", "application/json");
-        return r;
+        // newFixedLengthResponse(String) would default to text/html; a second
+        // Content-Type header makes Chromium reject the fetch outright
+        return newFixedLengthResponse(Response.Status.OK, "application/json; charset=utf-8", o.toString());
     }
 }
