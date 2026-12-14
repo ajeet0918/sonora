@@ -12,6 +12,8 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        getWindow().setStatusBarColor(0xFF07070D);
+        getWindow().setNavigationBarColor(0xFF07070D);
         try {
             server = new SonoraServer(getAssets());
             server.start();
@@ -19,6 +21,7 @@ public class MainActivity extends Activity {
             throw new RuntimeException("Sonora server failed to start", e);
         }
         web = new WebView(this);
+        WebView.setWebContentsDebuggingEnabled(true);
         web.getSettings().setJavaScriptEnabled(true);
         web.getSettings().setDomStorageEnabled(true);
         web.getSettings().setMediaPlaybackRequiresUserGesture(false);
@@ -29,11 +32,13 @@ public class MainActivity extends Activity {
 
     @Override
     public void onBackPressed() {
-        // back closes the fullscreen player first; only a second press leaves the app
+        // back: close fullscreen player, then walk the in-app view stack, then leave
         web.evaluateJavascript(
                 "(function(){var f=document.getElementById('fullscreen');"
-                        + "if(f&&f.classList.contains('open')){closeFull();return '1';}return '';})()",
-                value -> { if (!"\"1\"".equals(value)) finish(); });
+                        + "if(f&&f.classList.contains('open')){closeFull();return '1';}"
+                        + "if(typeof navStack!=='undefined'&&navStack.length){document.getElementById('back-btn').click();return '2';}"
+                        + "return '';})()",
+                value -> { if (!"\"1\"".equals(value) && !"\"2\"".equals(value)) finish(); });
     }
 
     @Override

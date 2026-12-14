@@ -24,6 +24,7 @@ function fmt(s) {
 function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
+function rawAttr(o) { return encodeURIComponent(JSON.stringify(o)).replace(/'/g, '%27'); }
 let toastTimer;
 function toast(msg) {
   const t = $('#toast');
@@ -65,7 +66,7 @@ function tintFromArt(url) {
 
 /* ---------- track rendering ---------- */
 function cardHTML(s) {
-  return `<div class="card" data-id="${s.id}" data-raw='${encodeURIComponent(JSON.stringify(s))}'>
+  return `<div class="card" data-id="${s.id}" data-raw='${rawAttr(s)}'>
     ${s.explicit ? '<span class="badge-e">E</span>' : ''}
     <img loading="lazy" src="${esc(s.art)}" alt="">
     <div class="t">${esc(s.title)}</div>
@@ -75,7 +76,7 @@ function cardHTML(s) {
 }
 function trackHTML(s, context) {
   const isCur = state.queue[state.index] && state.queue[state.index].id === s.id;
-  return `<div class="track${isCur ? ' playing' : ''}" data-id="${s.id}" data-raw='${encodeURIComponent(JSON.stringify(s))}' data-ctx="${context}">
+  return `<div class="track${isCur ? ' playing' : ''}" data-id="${s.id}" data-raw='${rawAttr(s)}' data-ctx="${context}">
     <img loading="lazy" src="${esc(s.art)}" alt="">
     <div style="min-width:0">
       <div class="tt">${isCur ? '<span class="eq"><i></i><i></i><i></i></span>' : ''}${esc(s.title)}${s.explicit ? ' <span style="opacity:.5;font-size:11px">E</span>' : ''}</div>
@@ -257,15 +258,30 @@ function renderPlaylists() {
 
 /* ---------- views ---------- */
 const view = $('#view');
-function setView(name) {
+const navStack = [];
+let curView = null, curArg = null;
+function setView(name, arg, fromBack) {
+  if (!fromBack && curView !== null && !(curView === name && curArg === arg)) navStack.push([curView, curArg]);
+  curView = name; curArg = arg;
   state.view = name;
-  document.querySelectorAll('.nav-item').forEach(b => b.classList.toggle('active', b.dataset.view === name));
+  document.querySelectorAll('.nav-item').forEach(b => b.classList.toggle('active', b.dataset.view === (name === 'playlist' || name === 'artist' ? 'library' : name)));
   $('#top-search-pill').classList.toggle('hidden', name !== 'search');
   if (name === 'search') setTimeout(() => $('#search-input').focus(), 60);
 }
+const RENDERERS = {
+  home: () => showHome(), search: () => showSearch(), library: () => showLibrary(),
+  playlist: arg => showPlaylist(arg), artist: arg => showArtist(arg),
+};
+$('#back-btn').addEventListener('click', () => {
+  if ($('#fullscreen').classList.contains('open')) return closeFull();
+  const prev = navStack.pop();
+  if (!prev) return;
+  setView(prev[0], prev[1], true);
+  RENDERERS[prev[0]](prev[1]);
+});
 document.querySelectorAll('.nav-item').forEach(b => b.addEventListener('click', () => {
   setView(b.dataset.view);
-  ({ home: showHome, search: showSearch, library: showLibrary })[b.dataset.view]();
+  RENDERERS[b.dataset.view]();
 }));
 
 const SINGERS = ['Arijit Singh', 'The Weeknd', 'Taylor Swift', 'AP Dhillon', 'Shreya Ghoshal', 'Drake', 'A.R. Rahman', 'Dua Lipa', 'Kendrick Lamar', 'Seedhe Maut'];
@@ -285,7 +301,7 @@ async function artistsShelfHTML() {
 function showArtist(i) {
   const g = (state.artists || [])[i];
   if (!g) return;
-  setView('home');
+  setView('artist', i);
   view.innerHTML = `
     <div class="pl-hero artist-hero">
       <img src="${esc(g.songs[0].art)}" alt="" class="round">
@@ -336,7 +352,7 @@ async function showHome() {
 }
 function tilesHTML(picks) {
   return `<div class="tiles">${picks.map((p, i) => `
-    <div class="tile" data-i="${i}" data-raw='${encodeURIComponent(JSON.stringify(p))}'>
+    <div class="tile" data-i="${i}" data-raw='${rawAttr(p)}'>
       <img src="${esc(p.art)}" alt="">
       <span class="tn">${esc(p.title)}</span>
       <span class="tile-sub">${esc(p.sub)}</span>
@@ -491,7 +507,7 @@ function showPlaylist(id) {
   const liked = id === 'liked';
   const pl = liked ? { name: 'Liked Songs', songs: state.liked } : state.playlists.find(p => p.id === id);
   if (!pl) return;
-  setView('library');
+  setView('playlist', id);
   view.innerHTML = `
     <div class="pl-hero">
       ${pl.songs[0]?.art ? `<img src="${esc(pl.songs[0].art)}" alt="">` : `<span class="pl-swatch big" style="display:grid;place-items:center;font-size:60px;background:var(--grad)">♥</span>`}

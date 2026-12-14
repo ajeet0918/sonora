@@ -11,7 +11,7 @@ a library that lives on your device. Runs on Android, Windows, Linux and macOS.
 
 | Platform | Get it |
 |---|---|
-| **Android** | **[Sonora-v1.2.apk](https://github.com/ajeet0918/sonora/raw/main/Sonora-v1.2.apk)** — tap, install, done (allow "unknown sources"). Fully standalone, nothing else to set up. |
+| **Android** | **[Sonora-v1.3.apk](https://github.com/ajeet0918/sonora/raw/main/Sonora-v1.3.apk)** — tap, install, done (allow "unknown sources"). Fully standalone, nothing else to set up. |
 | **Windows** | [Download ZIP](https://github.com/ajeet0918/sonora/archive/refs/heads/main.zip) → unzip → double-click `sonora.bat` |
 | **Linux** | `git clone https://github.com/ajeet0918/sonora.git && cd sonora && ./sonora.sh` |
 | **macOS** | `git clone https://github.com/ajeet0918/sonora.git && cd sonora && npm start` → open http://localhost:8569 |

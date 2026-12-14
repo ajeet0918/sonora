@@ -147,9 +147,11 @@ public class SonoraServer extends NanoHTTPD {
         return new JSONObject().put("suggestions", out);
     }
 
-    private JSONObject home() {
+    private JSONObject home() throws org.json.JSONException {
         // homepage endpoint is unreliable; the web UI seeds itself from vibe searches
-        return new JSONObject();
+        JSONObject o = new JSONObject();
+        o.put("sections", new org.json.JSONArray());
+        return o;
     }
 
     private JSONObject lyrics(String t, String a) {
