@@ -1,9 +1,12 @@
 package com.sonora.app;
 
 import android.app.Activity;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.os.Build;
 import android.os.Bundle;
+import android.view.ViewGroup;
 import android.webkit.WebView;
-import android.webkit.WebViewClient;
 
 public class MainActivity extends Activity {
     private SonoraServer server;
@@ -20,13 +23,14 @@ public class MainActivity extends Activity {
         } catch (Exception e) {
             throw new RuntimeException("Sonora server failed to start", e);
         }
-        web = new WebView(this);
-        WebView.setWebContentsDebuggingEnabled(true);
-        web.getSettings().setJavaScriptEnabled(true);
-        web.getSettings().setDomStorageEnabled(true);
-        web.getSettings().setMediaPlaybackRequiresUserGesture(false);
-        web.setWebViewClient(new WebViewClient());
-        web.loadUrl("http://127.0.0.1:" + SonoraServer.PORT + "/");
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS}, 1);
+        }
+        Intent i = new Intent(this, PlayerService.class);
+        if (Build.VERSION.SDK_INT >= 26) startForegroundService(i); else startService(i);
+        web = PlayerService.ensure(this);
+        if (web.getParent() != null) ((ViewGroup) web.getParent()).removeView(web);
         setContentView(web);
     }
 
@@ -43,7 +47,15 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
-        if (server != null) server.stop();
+        // WebView + server live on in PlayerService so music keeps playing
+        if (isFinishing() && server != null) {
+            new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() -> {
+                if (PlayerService.inst == null && server != null) {
+                    server.stop();
+                    server = null;
+                }
+            }, 3000);
+        }
         super.onDestroy();
     }
 }

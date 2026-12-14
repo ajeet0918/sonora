@@ -25,6 +25,9 @@ function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
 function rawAttr(o) { return encodeURIComponent(JSON.stringify(o)).replace(/'/g, '%27'); }
+function readCache(k, maxAge) { try { const v = JSON.parse(localStorage.getItem(k)); if (v && Date.now() - v.ts < maxAge) return v.data; } catch {} return null; }
+function writeCache(k, data) { try { localStorage.setItem(k, JSON.stringify({ ts: Date.now(), data })); } catch {} }
+function nativeMedia(o) { try { window.Sonora && Sonora.post(JSON.stringify(o)); } catch {} }
 let toastTimer;
 function toast(msg) {
   const t = $('#toast');
@@ -131,7 +134,16 @@ function loadCurrent() {
   }
   renderQueue();
   markPlayingRow();
+  writeCache('sonora-queue', { q: state.queue, i: state.index });
+  nativeMedia({ ev: 'meta', title: s.title, artist: s.artist, art: s.art, dur: (s.duration || 0) * 1000 });
 }
+window.mediaCmd = c => {
+  if (c === 'play') { if (audio.paused) $('#btn-play').click(); }
+  else if (c === 'pause') { if (!audio.paused) $('#btn-play').click(); }
+  else if (c === 'toggle') $('#btn-play').click();
+  else if (c === 'next') next(true);
+  else if (c === 'prev') prev();
+};
 function markPlayingRow() {
   const cur = state.queue[state.index];
   document.querySelectorAll('.track').forEach(el => {
@@ -158,8 +170,8 @@ function prev() {
   if (state.index > 0) { state.index--; loadCurrent(); }
 }
 
-audio.addEventListener('play', () => { state.playing = true; syncPlayIcons(); });
-audio.addEventListener('pause', () => { state.playing = false; syncPlayIcons(); });
+audio.addEventListener('play', () => { state.playing = true; syncPlayIcons(); nativeMedia({ ev: 'state', playing: true }); });
+audio.addEventListener('pause', () => { state.playing = false; syncPlayIcons(); nativeMedia({ ev: 'state', playing: false }); });
 audio.addEventListener('ended', () => next(false));
 audio.addEventListener('timeupdate', () => {
   const p = audio.duration ? audio.currentTime / audio.duration : 0;
@@ -286,11 +298,15 @@ document.querySelectorAll('.nav-item').forEach(b => b.addEventListener('click', 
 
 const SINGERS = ['Arijit Singh', 'The Weeknd', 'Taylor Swift', 'AP Dhillon', 'Shreya Ghoshal', 'Drake', 'A.R. Rahman', 'Dua Lipa', 'Kendrick Lamar', 'Seedhe Maut'];
 async function artistsShelfHTML() {
-  const groups = await Promise.all(SINGERS.map(async n => {
-    try { return { name: n, songs: (await api('/api/search?q=' + encodeURIComponent(n))).songs.slice(0, 18) }; }
-    catch { return null; }
-  }));
-  const ok = groups.filter(g => g && g.songs.length);
+  let ok = readCache('sonora-artists', 24 * 3600e3);
+  if (!ok) {
+    const groups = await Promise.all(SINGERS.map(async n => {
+      try { return { name: n, songs: (await api('/api/search?q=' + encodeURIComponent(n))).songs.slice(0, 18) }; }
+      catch { return null; }
+    }));
+    ok = groups.filter(g => g && g.songs.length);
+    writeCache('sonora-artists', ok);
+  }
   state.artists = ok;
   return `<div class="row"><h2>Artists you might like</h2><div class="cards scroller artists">${ok.map((g, i) => `
     <div class="artist-card" data-a="${i}">
@@ -319,12 +335,15 @@ function showArtist(i) {
 
 async function showHome() {
   view.innerHTML = heroHTML() + '<div class="empty">Loading your mix…</div>';
-  let sections = [];
-  try { ({ sections } = await api('/api/home')); } catch {}
-  if (!sections.length) {
-    // seed the home page from a few vibe searches when the chart call fails
-    const seeds = ['top hits 2026', 'lofi chill', 'party mix', 'romantic hindi songs', 'punjabi hits 2026', 'english pop hits', 'workout mix'];
-    sections = await Promise.all(seeds.map(async q => ({ title: q, songs: (await api('/api/search?q=' + encodeURIComponent(q))).songs.slice(0, 12) })));
+  let sections = readCache('sonora-home', 3 * 3600e3);
+  if (!sections) {
+    try { ({ sections } = await api('/api/home')); } catch {}
+    if (!sections || !sections.length) {
+      // seed the home page from a few vibe searches when the chart call fails
+      const seeds = ['top hits 2026', 'lofi chill', 'party mix', 'romantic hindi songs', 'punjabi hits 2026', 'english pop hits', 'workout mix'];
+      sections = await Promise.all(seeds.map(async q => ({ title: q, songs: (await api('/api/search?q=' + encodeURIComponent(q))).songs.slice(0, 12) })));
+    }
+    writeCache('sonora-home', sections);
   }
   const rows = [];
   const picks = [];
@@ -617,4 +636,10 @@ if (q0) {
 } else {
   setView('home');
   showHome();
+  const savedQ = readCache('sonora-queue', 30 * 24 * 3600e3);
+  if (savedQ && savedQ.q && savedQ.q.length) {
+    state.queue = savedQ.q;
+    state.index = Math.min(savedQ.i, savedQ.q.length - 1);
+    loadCurrent();
+  }
 }
