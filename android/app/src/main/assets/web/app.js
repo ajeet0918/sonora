@@ -16,6 +16,11 @@ const state = {
 
 const audio = $('#audio');
 
+const prefs = Object.assign(
+  { autoScroll: true, xfade: 0, sleepEnd: 0 },
+  JSON.parse(localStorage.getItem('sonora.prefs') || '{}'));
+function savePrefs() { try { localStorage.setItem('sonora.prefs', JSON.stringify(prefs)); } catch {} }
+
 /* ---------- helpers ---------- */
 function fmt(s) {
   s = Math.max(0, Math.floor(s || 0));
@@ -112,11 +117,16 @@ function playGroup(songs, i) {
   state.index = i;
   loadCurrent();
 }
+function streamURL(s) {
+  return `${BASE}/api/stream/${s.id}?e=${encodeURIComponent(s.enc || '')}`
+    + `&t=${encodeURIComponent(s.title)}&a=${encodeURIComponent(s.artist)}`;
+}
 function loadCurrent() {
   const s = state.queue[state.index];
   if (!s) return;
-  audio.src = `${BASE}/api/stream/${s.id}?e=${encodeURIComponent(s.enc || '')}`
-    + `&t=${encodeURIComponent(s.title)}&a=${encodeURIComponent(s.artist)}`;
+  xfadeFired = false;
+  audio.volume = 0.9;
+  audio.src = streamURL(s);
   audio.play().catch(() => {});
   $('#p-title').textContent = s.title;
   $('#p-artist').textContent = s.artist;
@@ -173,18 +183,55 @@ function prev() {
 audio.addEventListener('play', () => { state.playing = true; syncPlayIcons(); nativeMedia({ ev: 'state', playing: true }); });
 audio.addEventListener('pause', () => { state.playing = false; syncPlayIcons(); nativeMedia({ ev: 'state', playing: false }); });
 audio.addEventListener('ended', () => next(false));
+let xfadeFired = false, fadeTimer = null;
+function fadeVolume(to, secs) {
+  clearInterval(fadeTimer);
+  const from = audio.volume, step = 100, n = Math.max(1, secs * 1000 / step);
+  let i = 0;
+  fadeTimer = setInterval(() => {
+    i++;
+    audio.volume = Math.min(1, Math.max(0, from + (to - from) * (i / n)));
+    if (i >= n) clearInterval(fadeTimer);
+  }, step);
+}
 audio.addEventListener('timeupdate', () => {
   const p = audio.duration ? audio.currentTime / audio.duration : 0;
   $('#progress-fill').style.width = $('#progress-fill-fs').style.width = `${p * 100}%`;
   $('#t-cur').textContent = $('#t-cur-fs').textContent = fmt(audio.currentTime);
   $('#t-dur').textContent = $('#t-dur-fs').textContent = fmt(audio.duration);
+  if (prefs.xfade && audio.duration && !xfadeFired && !audio.paused
+      && audio.duration - audio.currentTime <= prefs.xfade + 0.4
+      && state.index < state.queue.length - 1) {
+    xfadeFired = true;
+    fadeVolume(0, prefs.xfade);
+  }
+  karaokeTick();
 });
-audio.addEventListener('error', () => { if (state.queue[state.index]) toast('Stream failed — trying next'); next(false); });
+audio.addEventListener('playing', () => {
+  streamRetried = false;
+  if (xfadeFired || audio.volume < 0.85) fadeVolume(0.9, 1);
+});
+let streamRetried = false;
+audio.addEventListener('error', async () => {
+  const s = state.queue[state.index];
+  if (!s) return;
+  if (!streamRetried && s.title) {
+    streamRetried = true;
+    try {
+      const r = await api('/api/search?q=' + encodeURIComponent(s.title + ' ' + s.artist));
+      const fresh = (r.songs || []).find(x => x.id === s.id);
+      if (fresh) { Object.assign(s, fresh); toast('Refreshing stream link…'); loadCurrent(); return; }
+    } catch {}
+  }
+  toast('Stream failed — trying next');
+  next(false);
+});
 function syncPlayIcons() {
   $('#ic-play').classList.toggle('hidden', state.playing);
   $('#ic-pause').classList.toggle('hidden', !state.playing);
   $('#fs-ic-play').classList.toggle('hidden', state.playing);
   $('#fs-ic-pause').classList.toggle('hidden', !state.playing);
+  $('#player').classList.toggle('playing', state.playing);
 }
 /* fullscreen controls mirror the player bar */
 $('#fs-play').addEventListener('click', () => $('#btn-play').click());
@@ -276,14 +323,26 @@ function setView(name, arg, fromBack) {
   if (!fromBack && curView !== null && !(curView === name && curArg === arg)) navStack.push([curView, curArg]);
   curView = name; curArg = arg;
   state.view = name;
-  document.querySelectorAll('.nav-item').forEach(b => b.classList.toggle('active', b.dataset.view === (name === 'playlist' || name === 'artist' ? 'library' : name)));
+  document.querySelectorAll('.nav-item').forEach(b => b.classList.toggle('active', b.dataset.view === (name === 'playlist' || name === 'artist' || name === 'settings' ? 'library' : name)));
   $('#top-search-pill').classList.toggle('hidden', name !== 'search');
+  $('#back-btn').classList.toggle('hidden', name === 'home');
   if (name === 'search') setTimeout(() => $('#search-input').focus(), 60);
 }
 const RENDERERS = {
   home: () => showHome(), search: () => showSearch(), library: () => showLibrary(),
   playlist: arg => showPlaylist(arg), artist: arg => showArtist(arg),
+  settings: () => showSettings(),
 };
+$('#btn-settings').addEventListener('click', () => { setView('settings'); showSettings(); });
+/* top bar tucks away scrolling down, returns scrolling up */
+let lastScrollY = 0;
+$('#main').addEventListener('scroll', () => {
+  const y = $('#main').scrollTop;
+  const bar = $('.topbar');
+  if (y > 90 && y > lastScrollY + 6) bar.classList.add('tuck');
+  else if (y < lastScrollY - 6 || y < 60) bar.classList.remove('tuck');
+  lastScrollY = y;
+}, { passive: true });
 $('#back-btn').addEventListener('click', () => {
   if ($('#fullscreen').classList.contains('open')) return closeFull();
   const prev = navStack.pop();
@@ -339,10 +398,15 @@ async function showHome() {
   if (!sections) {
     try { ({ sections } = await api('/api/home')); } catch {}
     if (!sections || !sections.length) {
-      // seed the home page from a few vibe searches when the chart call fails
+      // seed the home page from a few vibe searches when the chart call fails;
+      // one dead search must not take the whole home down
       const seeds = ['top hits 2026', 'lofi chill', 'party mix', 'romantic hindi songs', 'punjabi hits 2026', 'english pop hits', 'workout mix'];
-      sections = await Promise.all(seeds.map(async q => ({ title: q, songs: (await api('/api/search?q=' + encodeURIComponent(q))).songs.slice(0, 12) })));
+      sections = (await Promise.all(seeds.map(async q => {
+        try { return { title: q, songs: (await api('/api/search?q=' + encodeURIComponent(q))).songs.slice(0, 12) }; }
+        catch { return { title: q, songs: [] }; }
+      }))).filter(s => s.songs.length);
     }
+    if (!sections) sections = [];
     writeCache('sonora-home', sections);
   }
   const rows = [];
@@ -365,8 +429,9 @@ async function showHome() {
   }));
   const hp = view.querySelector('.hero-play');
   if (hp) hp.addEventListener('click', () => {
-    const first = sections[0];
-    if (first && first.songs.length) playGroup(first.songs, 0);
+    const mix = sections.find(s => s.songs.length) || { songs: state.history };
+    if (mix.songs.length) playGroup(mix.songs, 0);
+    else toast('Nothing loaded yet — check your connection');
   });
 }
 function tilesHTML(picks) {
@@ -469,7 +534,9 @@ async function runSearch(q) {
   const host = view.querySelector('#results');
   if (!host) return;
   host.innerHTML = '<div class="empty">Searching…</div>';
-  const r = await api('/api/search?q=' + encodeURIComponent(q));
+  let r;
+  try { r = await api('/api/search?q=' + encodeURIComponent(q)); }
+  catch { host.innerHTML = '<div class="empty"><span class="big-emoji">📡</span>Search failed — check your connection.</div>'; return; }
   if (!r.songs?.length) return (host.innerHTML = `<div class="empty"><span class="big-emoji">🔍</span>No results for “${esc(q)}”</div>`);
   host.innerHTML = `<div class="section-head"><h2>Songs</h2><span class="count">${r.songs.length} of ${r.total}</span></div>
     <div class="tracks">${r.songs.map(s => trackHTML(s, 'search')).join('')}</div>`;
@@ -589,8 +656,9 @@ document.addEventListener('keydown', e => {
   if (e.code === 'Escape') closeFull();
 });
 
-/* ---------- lyrics ---------- */
+/* ---------- lyrics (karaoke) ---------- */
 const lyricCache = {};
+let lyLines = null, lyActive = -1;
 function closeFull() {
   $('#fs-lyrics').classList.remove('open');
   $('#fullscreen').classList.remove('open', 'ly-open');
@@ -600,14 +668,118 @@ function closeLyrics() {
   $('#fs-lyrics').classList.remove('open');
   $('#fullscreen').classList.remove('ly-open');
   $('#fs-lyrics-btn').classList.remove('on');
+  lyLines = null; lyActive = -1;
 }
-function renderLyrics(text) {
+function parseLRC(src) {
+  const lines = [];
+  for (const raw of String(src).split(/\r?\n/)) {
+    const stamps = [...raw.matchAll(/\[(\d{1,2}):(\d{2})(?:[.:](\d{1,3}))?\]/g)];
+    const text = raw.replace(/(\[[^\]]*\]\s*)+/g, '');
+    if (!stamps.length || !text.trim()) continue;
+    const wordTags = [...text.matchAll(/<(\d{1,2}):(\d{2})(?:[.:](\d{1,3})?)?>/g)];
+    for (const m of stamps) {
+      const t = +m[1] * 60 + +m[2] + +('.' + (m[3] || '0'));
+      if (wordTags.length) {
+        const words = [];
+        const parts = text.split(/(<\d{1,2}:\d{2}(?:[.:]\d{1,3})?>)/);
+        for (let i = 1; i < parts.length; i += 2) {
+          const wm = parts[i].match(/<(\d{1,2}):(\d{2})(?:[.:](\d{1,3})?)?>/);
+          const x = (parts[i + 1] || '').replace(/(\[[^\]]*\])/g, '');
+          if (wm && x) words.push({ t: +wm[1] * 60 + +wm[2] + +('.' + (wm[3] || '0')), x });
+        }
+        if (words.length) { lines.push({ t, words }); continue; }
+      }
+      lines.push({ t, x: text });
+    }
+  }
+  lines.sort((a, b) => a.t - b.t);
+  return lines;
+}
+function estimateLines(plain) {
+  const ls = plain.split(/\n+/).map(x => x.trim()).filter(Boolean);
+  const dur = audio.duration || (state.queue[state.index] || {}).duration || 180;
+  const tot = Math.max(1, ls.reduce((a, x) => a + x.length, 0));
+  let acc = 0;
+  return ls.map(x => { const t = acc / tot * Math.min(dur, 0.92 * dur); acc += x.length; return { t, x }; });
+}
+async function fetchLyrics(s) {
+  const clean = str => String(str || '').replace(/\s*\((?:feat|with)\.[^)]*\)/gi, '').trim();
+  const get = async url => {
+    const ac = new AbortController();
+    const to = setTimeout(() => ac.abort(), 6000);
+    try { return await fetch(url, { signal: ac.signal }); } finally { clearTimeout(to); }
+  };
+  try {
+    const q = new URLSearchParams({ track_name: clean(s.title), artist_name: clean(s.artist), album_name: clean(s.album), duration: String(Math.round(s.duration || 0)) });
+    let r = await get('https://lrclib.net/api/get?' + q);
+    if (r.ok) {
+      const j = await r.json();
+      if (j.syncedLyrics) return { lines: parseLRC(j.syncedLyrics) };
+      if (j.plainLyrics) return { plain: j.plainLyrics };
+    }
+    r = await get('https://lrclib.net/api/search?q=' + encodeURIComponent(clean(s.title) + ' ' + clean(s.artist)));
+    if (r.ok) {
+      const arr = await r.json();
+      const hit = arr.find(x => x.syncedLyrics) || arr[0];
+      if (hit) return hit.syncedLyrics ? { lines: parseLRC(hit.syncedLyrics) } : { plain: hit.plainLyrics };
+    }
+  } catch {}
+  try {
+    const j = await api(`/api/lyrics?t=${encodeURIComponent(s.title)}&a=${encodeURIComponent(s.artist)}`);
+    if (j.lyrics) return { plain: j.lyrics };
+  } catch {}
+  return {};
+}
+function renderLyrics(data) {
   const body = $('#ly-body');
-  if (!text) { body.innerHTML = '<div class="ly-status">No lyrics found for this track.</div>'; return; }
-  body.innerHTML = text.split(/\n+/).map(l => l.trim()).filter(Boolean)
-    .map(l => `<p class="ly-line">${l.replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]))}</p>`).join('');
+  lyLines = null; lyActive = -1;
+  if (!data || (!data.lines && !data.plain)) {
+    body.innerHTML = '<div class="ly-status">No lyrics found for this track.</div>';
+    return;
+  }
+  const lines = data.lines || estimateLines(data.plain);
+  if (!lines.length) { body.innerHTML = '<div class="ly-status">No lyrics found for this track.</div>'; return; }
+  lyLines = lines;
+  body.innerHTML = (data.lines ? '' : '<div class="ly-note">~ approximate sync</div>')
+    + lines.map((l, i) => `<p class="ly-line${l.words ? '' : ' fill'}" data-i="${i}">${
+      l.words ? l.words.map(w => `<span class="ly-w">${esc(w.x)}</span>`).join('') : esc(l.x)
+    }</p>`).join('') + '<p class="ly-pad"></p>';
   body.scrollTop = 0;
+  karaokeTick(true);
 }
+function karaokeTick(force) {
+  const body = $('#ly-body');
+  if (!lyLines || !body.querySelector('.ly-line')) return;
+  const t = audio.currentTime;
+  let idx = -1;
+  for (let i = 0; i < lyLines.length; i++) if (lyLines[i].t <= t + 0.25) idx = i;
+  if (idx === lyActive && !force) return;
+  const els = body.querySelectorAll('.ly-line');
+  if (lyActive >= 0 && els[lyActive]) {
+    els[lyActive].classList.remove('on');
+    els[lyActive].style.removeProperty('--p');
+    els[lyActive].querySelectorAll('.ly-w').forEach(w => w.classList.remove('now'));
+  }
+  lyActive = idx;
+  if (idx < 0) return;
+  const el = els[idx];
+  el.classList.add('on');
+  if (lyLines[idx].words) {
+    const ws = el.querySelectorAll('.ly-w');
+    ws.forEach((w, i) => {
+      const wt = lyLines[idx].words[i].t;
+      w.classList.toggle('past', t >= wt + 0.05);
+      w.classList.toggle('now', t >= wt && t < (lyLines[idx].words[i + 1] ? lyLines[idx].words[i + 1].t : lyLines[idx].words[i].t + 0.6));
+    });
+  } else {
+    const nt = lyLines[idx + 1] ? lyLines[idx + 1].t : lyLines[idx].t + 4;
+    el.style.setProperty('--p', Math.min(100, Math.max(0, (t - lyLines[idx].t) / Math.max(0.4, nt - lyLines[idx].t) * 100)) + '%');
+  }
+  if (prefs.autoScroll) {
+    body.scrollTo({ top: Math.max(0, el.offsetTop - body.clientHeight * 0.38), behavior: force ? 'auto' : 'smooth' });
+  }
+}
+setInterval(() => { if ($('#fs-lyrics').classList.contains('open')) karaokeTick(); }, 250);
 $('#fs-lyrics-btn').addEventListener('click', async () => {
   const panel = $('#fs-lyrics');
   if (panel.classList.contains('open')) return closeLyrics();
@@ -618,17 +790,101 @@ $('#fs-lyrics-btn').addEventListener('click', async () => {
   if (!s) return;
   if (lyricCache[s.id] !== undefined) return renderLyrics(lyricCache[s.id]);
   $('#ly-body').innerHTML = '<div class="ly-status">Loading lyrics…</div>';
-  try {
-    const j = await api(`/api/lyrics?t=${encodeURIComponent(s.title)}&a=${encodeURIComponent(s.artist)}`);
-    lyricCache[s.id] = j.lyrics || '';
-  } catch { lyricCache[s.id] = ''; }
-  renderLyrics(lyricCache[s.id]);
+  lyricCache[s.id] = await fetchLyrics(s);
+  if (panel.classList.contains('open') && state.queue[state.index] === s) renderLyrics(lyricCache[s.id]);
 });
 $('#ly-close').addEventListener('click', closeLyrics);
+
+/* ---------- settings ---------- */
+function showSettings() {
+  setView('settings');
+  const mins = [0, 15, 30, 45, 60, 90];
+  const sleepOn = prefs.sleepEnd ? Math.max(0, Math.round((prefs.sleepEnd - Date.now()) / 60000)) : 0;
+  view.innerHTML = `
+    <div class="set-wrap">
+      <h1 class="set-title">Settings</h1>
+      <div class="set-sec">
+        <div class="set-head">Playback</div>
+        <div class="set-row">
+          <div><b>Crossfade</b><small>Fade tracks out and in at the handoff</small></div>
+          <div class="set-ctl">
+            <input type="range" id="set-xfade" min="0" max="6" step="1" value="${prefs.xfade}">
+            <span class="set-val" id="xf-val">${prefs.xfade ? prefs.xfade + 's' : 'Off'}</span>
+          </div>
+        </div>
+        <div class="set-row">
+          <div><b>Lyrics auto-scroll</b><small>Keep the sung line centered, Netflix-style</small></div>
+          <button class="switch${prefs.autoScroll ? ' on' : ''}" id="set-scroll" aria-label="Toggle"></button>
+        </div>
+      </div>
+      <div class="set-sec">
+        <div class="set-head">Sleep timer</div>
+        <div class="sleep-chips">
+          ${mins.map(m => `<button class="chip${(m === 0 && !prefs.sleepEnd) || (m > 0 && sleepOn > m - 1 && sleepOn <= m) ? ' on' : ''}" data-m="${m}">${m === 0 ? 'Off' : m < 60 ? m + 'm' : m === 60 ? '1h' : '1h 30m'}</button>`).join('')}
+        </div>
+        <div class="set-row" id="sleep-status"><div><b id="sleep-label">${prefs.sleepEnd ? 'Music stops in' : 'No timer running'}</b><small id="sleep-sub">${prefs.sleepEnd ? 'Volume fades out over the last minute' : 'Pick a time — Sonora fades out and pauses itself'}</small></div><span class="sleep-count" id="sleep-count">${sleepOn}m</span></div>
+      </div>
+      <div class="set-sec">
+        <div class="set-head">Storage</div>
+        <div class="set-row">
+          <div><b>Clear caches</b><small>Home mix, artists and last queue are kept for instant loads</small></div>
+          <button class="ghost-btn" id="set-clear">Clear</button>
+        </div>
+      </div>
+      <div class="set-sec">
+        <div class="set-head">About</div>
+        <div class="set-row"><div><b>Sonora</b><small>v1.5 · JioSaavn + YouTube streams · works offline-friendly with cached mixes</small></div><img src="logo.png" class="set-logo" alt=""></div>
+      </div>
+    </div>`;
+  $('#set-xfade').addEventListener('input', e => {
+    prefs.xfade = +e.target.value; savePrefs();
+    $('#xf-val').textContent = prefs.xfade ? prefs.xfade + 's' : 'Off';
+    if (!prefs.xfade) { clearInterval(fadeTimer); audio.volume = 0.9; }
+  });
+  $('#set-scroll').addEventListener('click', e => {
+    prefs.autoScroll = !prefs.autoScroll; savePrefs();
+    e.currentTarget.classList.toggle('on', prefs.autoScroll);
+  });
+  view.querySelectorAll('.sleep-chips .chip').forEach(c => c.addEventListener('click', () => setSleep(+c.dataset.m)));
+  $('#set-clear').addEventListener('click', () => {
+    ['sonora-home', 'sonora-artists', 'sonora-queue'].forEach(k => localStorage.removeItem(k));
+    toast('Caches cleared');
+  });
+}
+let sleepTick;
+function setSleep(min) {
+  prefs.sleepEnd = min ? Date.now() + min * 60000 : 0;
+  savePrefs();
+  runSleep();
+  toast(min ? `Sleeping in ${min} min 🌙` : 'Sleep timer off');
+  if (state.view === 'settings') showSettings();
+}
+function runSleep() {
+  clearInterval(sleepTick);
+  if (!prefs.sleepEnd) return;
+  sleepTick = setInterval(() => {
+    const left = prefs.sleepEnd - Date.now();
+    if (left <= 0) {
+      clearInterval(sleepTick);
+      prefs.sleepEnd = 0; savePrefs();
+      audio.pause(); audio.volume = 0.9;
+      toast('Sleep timer — goodnight 🌙');
+      if (state.view === 'settings') showSettings();
+      return;
+    }
+    if (left < 60000) {
+      const target = Math.max(0.02, left / 60000 * 0.9);
+      if (target < audio.volume) audio.volume = target;
+    }
+    const c = $('#sleep-count');
+    if (c) c.textContent = Math.ceil(left / 60000) + 'm';
+  }, 1000);
+}
 
 /* ---------- boot ---------- */
 audio.volume = 0.9;
 renderPlaylists();
+if (prefs.sleepEnd && prefs.sleepEnd > Date.now()) runSleep(); else { prefs.sleepEnd = 0; savePrefs(); }
 const q0 = new URLSearchParams(location.search).get('q');
 if (q0) {
   setView('search'); showSearch();
