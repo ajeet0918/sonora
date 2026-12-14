@@ -1,0 +1,9 @@
+{
+  "name": "sonora",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Hybrid JioSaavn + YouTube music player",
+  "scripts": {
+    "start": "node --openssl-legacy-provider server.js"
+  }
+}

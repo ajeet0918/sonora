@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sonora</title>
+<link rel="stylesheet" href="style.css">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='0.9em' font-size='90'>🎵</text></svg>">
+</head>
+<body>
+<div class="bg-glow glow-a"></div>
+<div class="bg-glow glow-b"></div>
+<div class="bg-glow glow-c"></div>
+
+<div class="shell">
+  <aside class="sidebar">
+    <div class="logo"><span class="logo-mark"></span> Sonora</div>
+    <nav class="nav">
+      <button class="nav-item active" data-view="home" title="Home">
+        <svg viewBox="0 0 24 24"><path d="M3 11.5 12 4l9 7.5V20a1 1 0 0 1-1 1h-5v-6h-6v6H4a1 1 0 0 1-1-1z"/></svg> Home
+      </button>
+      <button class="nav-item" data-view="search" title="Search">
+        <svg viewBox="0 0 24 24"><path d="M10 4a6 6 0 1 0 4.47 10.03l4.27 4.27 1.42-1.42-4.27-4.27A6 6 0 0 0 10 4zm0 2a4 4 0 1 1 0 8 4 4 0 0 1 0-8z"/></svg> Search
+      </button>
+      <button class="nav-item" data-view="library" title="Your Library">
+        <svg viewBox="0 0 24 24"><path d="M4 3h2v18H4zm5 0h2v18H9zm5 .5 4.5 1.5-1.5 4.3-4.5-1.5zm6.9 8.2 1.9.6-3.2 9.6-1.9-.6z"/></svg> Library
+      </button>
+    </nav>
+    <div class="lib-block">
+      <div class="lib-head">Playlists <button id="new-playlist" class="mini-btn" title="New playlist">+</button></div>
+      <div id="playlist-list" class="playlist-list"></div>
+    </div>
+    <div class="side-foot">Saavn + YouTube · made with Sonora</div>
+  </aside>
+
+  <main class="main" id="main">
+    <div class="topbar">
+      <div class="topbar-nav"><button id="back-btn" class="icon-btn" title="Back"><svg viewBox="0 0 24 24"><path d="M15 4l-8 8 8 8 1.4-1.4L9.8 12l6.6-6.6z"/></svg></button></div>
+      <div class="search-pill hidden" id="top-search-pill">
+        <svg viewBox="0 0 24 24"><path d="M10 4a6 6 0 1 0 4.47 10.03l4.27 4.27 1.42-1.42-4.27-4.27A6 6 0 0 0 10 4zm0 2a4 4 0 1 1 0 8 4 4 0 0 1 0-8z"/></svg>
+        <input id="search-input" placeholder="What do you want to play?" autocomplete="off" spellcheck="false">
+      </div>
+      <div class="topbar-user"><span class="avatar">S</span></div>
+    </div>
+    <div id="view" class="view"></div>
+  </main>
+
+  <aside class="queue-panel" id="queue-panel">
+    <div class="queue-head"><h3>Queue</h3><button class="icon-btn" id="queue-close">✕</button></div>
+    <div id="queue-list" class="queue-list"></div>
+    <button class="clear-btn" id="queue-clear">Clear queue</button>
+  </aside>
+</div>
+
+<div class="player" id="player">
+  <div class="player-left">
+  <div class="player-art-wrap">
+    <div class="player-glow" id="player-glow"></div>
+    <img id="p-art" class="player-art" alt="" src="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><rect width='64' height='64' rx='14' fill='%23232331'/></svg>">
+    <button class="expand-btn" id="expand-player" title="Now playing">
+      <svg viewBox="0 0 24 24"><path d="M4 9h2V4h5V2H4zm16-7h-5v2h5v5h2V4a2 2 0 0 0-2-2zM4 20h5v-2H4v-5H2v5a2 2 0 0 0 2 2zm16 0h-5v2h5a2 2 0 0 0 2-2v-5h-2z"/></svg>
+    </button>
+  </div>
+  <div class="player-meta">
+    <div class="p-title" id="p-title">Not playing</div>
+    <div class="p-artist" id="p-artist">Find something you love</div>
+  </div>
+  <button class="icon-btn heart-btn" id="btn-like" title="Save to Liked">
+    <svg viewBox="0 0 24 24"><path d="M12 21s-7.5-4.9-10-9.2C.4 8.6 2.4 5 5.9 5c2 0 3.3 1.1 4.1 2.3h4c.8-1.2 2.1-2.3 4.1-2.3 3.5 0 5.5 3.6 3.9 6.8C19.5 16.1 12 21 12 21z"/></svg>
+  </button>
+  </div>
+  <div class="player-controls">
+    <div class="ctl-row">
+      <button class="icon-btn sm" id="btn-shuffle" title="Shuffle"><svg viewBox="0 0 24 24"><path d="M17 4h4v4h-2V7.4L15.4 11 14 9.6 17.6 6zM3 6h2.8l4 4.8-4 5.2H3v-2h1.9l3.4-4.4L4.9 8H3zm14.6 10L21 12.6V16h-2v-1.4l-3 3z"/></svg></button>
+      <button class="icon-btn" id="btn-prev" title="Previous"><svg viewBox="0 0 24 24"><path d="M7 5h2v14H7zm12 0v14l-10-7z"/></svg></button>
+      <button class="play-btn" id="btn-play" title="Play/Pause"><svg id="ic-play" viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg><svg id="ic-pause" class="hidden" viewBox="0 0 24 24"><path d="M7 5h4v14H7zm6 0h4v14h-4z"/></svg></button>
+      <button class="icon-btn" id="btn-next" title="Next"><svg viewBox="0 0 24 24"><path d="M15 5h2v14h-2zM5 5l10 7-10 7z"/></svg></button>
+      <button class="icon-btn sm" id="btn-repeat" title="Repeat"><svg viewBox="0 0 24 24"><path d="M7 7h10v3l4-4-4-4v3H5v6h2zm10 10H7v-3l-4 4 4 4v-3h12v-6h-2z"/></svg></button>
+    </div>
+    <div class="progress-row">
+      <span class="time" id="t-cur">0:00</span>
+      <div class="progress" id="progress"><div class="progress-fill" id="progress-fill"><span class="prog-knob"></span></div></div>
+      <span class="time" id="t-dur">0:00</span>
+    </div>
+  </div>
+  <div class="player-right">
+    <button class="icon-btn sm" id="btn-queue" title="Queue"><svg viewBox="0 0 24 24"><path d="M3 6h13v2H3zm0 5h13v2H3zm0 5h8v2H3zm15-5v6.3a2.5 2.5 0 1 1-1.5-2.3V11H18z"/></svg></button>
+    <div class="volume">
+      <button class="icon-btn sm" id="btn-mute"><svg viewBox="0 0 24 24"><path d="M4 9v6h4l5 4V5L8 9zm12.5 3a4.5 4.5 0 0 0-2.5-4v8a4.5 4.5 0 0 0 2.5-4z"/></svg></button>
+      <input type="range" id="volume" min="0" max="1" step="0.01" value="0.9">
+    </div>
+  </div>
+</div>
+
+<div class="fullscreen" id="fullscreen">
+  <button class="icon-btn fs-close" id="fs-close"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round"/></svg></button>
+  <div class="fs-art-wrap">
+    <img id="fs-art" class="fs-art" alt="">
+    <div class="vinyl-ring"></div>
+  </div>
+  <div class="fs-meta"><div class="fs-title" id="fs-title"></div><div class="fs-artist" id="fs-artist"></div></div>
+  <div class="fs-progress">
+    <div class="progress big" id="progress-fs"><div class="progress-fill" id="progress-fill-fs"><span class="prog-knob"></span></div></div>
+    <div class="fs-times"><span id="t-cur-fs">0:00</span><span id="t-dur-fs">0:00</span></div>
+  </div>
+</div>
+
+<audio id="audio"></audio>
+<div class="toast" id="toast"></div>
+
+<script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Sonora
+Comment=Music player — JioSaavn + YouTube
+Exec=/home/ajeet/Documents/Qoder/2026-12-14/eddf150f/sonora/sonora.sh
+Icon=audio-x-generic
+Categories=AudioVideo;Player;Audio;
+Terminal=false
