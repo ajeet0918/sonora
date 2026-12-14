@@ -75,7 +75,6 @@ function tintFromArt(url) {
 /* ---------- track rendering ---------- */
 function cardHTML(s) {
   return `<div class="card" data-id="${s.id}" data-raw='${rawAttr(s)}'>
-    ${s.explicit ? '<span class="badge-e">E</span>' : ''}
     <img loading="lazy" src="${esc(s.art)}" alt="">
     <div class="t">${esc(s.title)}</div>
     <div class="a">${esc(s.artist)}</div>
@@ -87,7 +86,7 @@ function trackHTML(s, context) {
   return `<div class="track${isCur ? ' playing' : ''}" data-id="${s.id}" data-raw='${rawAttr(s)}' data-ctx="${context}">
     <img loading="lazy" src="${esc(s.art)}" alt="">
     <div style="min-width:0">
-      <div class="tt">${isCur ? '<span class="eq"><i></i><i></i><i></i></span>' : ''}${esc(s.title)}${s.explicit ? ' <span style="opacity:.5;font-size:11px">E</span>' : ''}</div>
+      <div class="tt">${isCur ? '<span class="eq"><i></i><i></i><i></i></span>' : ''}${esc(s.title)}</div>
       <div class="ta">${esc(s.artist)}${s.album ? ` · ${esc(s.album)}` : ''}</div>
     </div>
     <div style="display:flex;align-items:center;gap:12px">
@@ -135,7 +134,8 @@ function loadCurrent() {
   $('#p-art').src = s.art;
   $('#fs-art').src = s.art;
   tintFromArt(s.art);
-  closeLyrics();
+  if ($('#fs-lyrics').classList.contains('open')) { lyLines = null; lyActive = -1; ensureLyricsFor(s); }
+  else closeLyrics();
   $('#btn-like').classList.toggle('liked', state.liked.some(x => x.id === s.id));
   $('#fs-like-btn').classList.toggle('liked', state.liked.some(x => x.id === s.id));
   if (!state.history[0] || state.history[0].id !== s.id) {
@@ -660,14 +660,18 @@ document.addEventListener('keydown', e => {
 const lyricCache = {};
 let lyLines = null, lyActive = -1;
 function closeFull() {
-  $('#fs-lyrics').classList.remove('open');
-  $('#fullscreen').classList.remove('open', 'ly-open');
-  $('#fs-lyrics-btn').classList.remove('on');
+  closeLyrics();
+  $('#fullscreen').classList.remove('open');
+}
+function parkLyrics() {
+  const p = $('#fs-lyrics');
+  if (p.parentElement !== $('#fullscreen')) $('#fullscreen').appendChild(p);
 }
 function closeLyrics() {
   $('#fs-lyrics').classList.remove('open');
   $('#fullscreen').classList.remove('ly-open');
   $('#fs-lyrics-btn').classList.remove('on');
+  parkLyrics();
   lyLines = null; lyActive = -1;
 }
 function parseLRC(src) {
@@ -782,25 +786,80 @@ function karaokeTick(force) {
   }
 }
 setInterval(() => { if ($('#fs-lyrics').classList.contains('open')) karaokeTick(); }, 120);
-$('#fs-lyrics-btn').addEventListener('click', async () => {
+async function ensureLyricsFor(s) {
+  const body = $('#ly-body');
+  if (lyricCache[s.id] !== undefined) return renderLyrics(lyricCache[s.id]);
+  body.innerHTML = '<div class="ly-status">Loading lyrics…</div>';
+  lyricCache[s.id] = await fetchLyrics(s);
+  if (state.queue[state.index] === s && $('#fs-lyrics').classList.contains('open'))
+    renderLyrics(lyricCache[s.id]);
+}
+$('#fs-lyrics-btn').addEventListener('click', () => {
   const panel = $('#fs-lyrics');
   if (panel.classList.contains('open')) return closeLyrics();
   panel.classList.add('open');
   $('#fullscreen').classList.add('ly-open');
   $('#fs-lyrics-btn').classList.add('on');
+  /* mobile: lyrics float over the artwork itself, not a bottom sheet */
+  if (innerWidth <= 900) $('.fs-art-wrap').appendChild(panel);
+  else parkLyrics();
   const s = state.queue[state.index];
-  if (!s) return;
-  if (lyricCache[s.id] !== undefined) return renderLyrics(lyricCache[s.id]);
-  $('#ly-body').innerHTML = '<div class="ly-status">Loading lyrics…</div>';
-  lyricCache[s.id] = await fetchLyrics(s);
-  if (panel.classList.contains('open') && state.queue[state.index] === s) renderLyrics(lyricCache[s.id]);
+  if (s) ensureLyricsFor(s);
 });
 $('#ly-close').addEventListener('click', closeLyrics);
 /* tapping the artwork toggles lyrics — every platform */
+let swipeGuard = false;
 $('.fs-art-wrap').addEventListener('click', () => {
+  if (swipeGuard) return;
   if ($('#fs-lyrics').classList.contains('open')) closeLyrics();
   else $('#fs-lyrics-btn').click();
 });
+/* mobile: swipe art left → next, right → previous, down → dismiss */
+const artWrap = $('.fs-art-wrap');
+let sw = null;
+artWrap.addEventListener('touchstart', e => {
+  if (innerWidth > 900 || $('#fs-lyrics').classList.contains('open')) return;
+  const t = e.touches[0];
+  sw = { x: t.clientX, y: t.clientY, dx: 0, dy: 0, axis: '' };
+}, { passive: true });
+artWrap.addEventListener('touchmove', e => {
+  if (!sw) return;
+  const t = e.touches[0];
+  sw.dx = t.clientX - sw.x;
+  sw.dy = t.clientY - sw.y;
+  if (!sw.axis && (Math.abs(sw.dx) > 8 || Math.abs(sw.dy) > 8))
+    sw.axis = Math.abs(sw.dx) >= Math.abs(sw.dy) ? 'x' : 'y';
+  if (sw.axis === 'x') artWrap.style.transform = `translateX(${sw.dx * 0.55}px) rotate(${sw.dx * 0.012}deg)`;
+  else if (sw.axis === 'y') {
+    const d = Math.max(0, sw.dy);
+    artWrap.style.transform = `translateY(${d * 0.6}px) scale(${1 - Math.min(d, 260) / 1600})`;
+    $('#fullscreen').style.opacity = String(1 - Math.min(d, 400) / 700);
+  }
+}, { passive: true });
+artWrap.addEventListener('touchend', () => {
+  if (!sw) return;
+  const { dx, dy, axis } = sw;
+  sw = null;
+  if (Math.abs(dx) > 10 || Math.abs(dy) > 10) { swipeGuard = true; setTimeout(() => swipeGuard = false, 150); }
+  if (axis === 'y' && dy > 100) {
+    artWrap.style.transition = 'transform .22s ease-in';
+    $('#fullscreen').style.transition = 'opacity .22s ease-in';
+    artWrap.style.transform = 'translateY(70vh) scale(.8)';
+    $('#fullscreen').style.opacity = '0';
+    setTimeout(() => {
+      closeFull();
+      artWrap.style.transition = $('#fullscreen').style.transition = '';
+      artWrap.style.transform = '';
+      $('#fullscreen').style.opacity = '';
+    }, 240);
+    return;
+  }
+  artWrap.style.transition = 'transform .3s cubic-bezier(.2,.8,.2,1)';
+  artWrap.style.transform = '';
+  setTimeout(() => { artWrap.style.transition = ''; }, 320);
+  if (dx < -70) $('#btn-next').click();
+  else if (dx > 70) $('#btn-prev').click();
+}, { passive: true });
 
 /* ---------- settings ---------- */
 function showSettings() {
@@ -840,7 +899,7 @@ function showSettings() {
       </div>
       <div class="set-sec">
         <div class="set-head">About</div>
-        <div class="set-row"><div><b>Sonora</b><small>v1.5 · JioSaavn + YouTube streams · works offline-friendly with cached mixes</small></div><img src="logo.png" class="set-logo" alt=""></div>
+        <div class="set-row"><div><b>Sonora</b><small>v1.7 · JioSaavn + YouTube streams · works offline-friendly with cached mixes</small></div><img src="logo.png" class="set-logo" alt=""></div>
       </div>
     </div>`;
   $('#set-xfade').addEventListener('input', e => {
