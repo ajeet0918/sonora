@@ -37,6 +37,7 @@ public class SonoraServer extends NanoHTTPD {
         Map<String, String> q = session.getParms();
         try {
             if ("/api/search".equals(path)) return json(search(q.getOrDefault("q", ""), q.getOrDefault("page", "1")));
+            if ("/api/mix".equals(path)) return json(mix(q.getOrDefault("q", ""), q.getOrDefault("by", "")));
             if ("/api/suggest".equals(path)) return json(suggest(q.getOrDefault("q", "")));
             if ("/api/lyrics".equals(path)) return json(lyrics(q.getOrDefault("t", ""), q.getOrDefault("a", "")));
             if ("/api/home".equals(path)) return json(home());
@@ -103,7 +104,7 @@ public class SonoraServer extends NanoHTTPD {
     }
 
     private JSONObject search(String query, String page) throws Exception {
-        JSONObject j = new JSONObject(saavnCall("__call=search.getResults&page=" + page + "&n=20&q=" + URLDecoder.decode(query, "UTF-8").replace(" ", "%20")));
+        JSONObject j = new JSONObject(saavnCall("__call=search.getResults&page=" + page + "&n=40&q=" + URLDecoder.decode(query, "UTF-8").replace(" ", "%20")));
         JSONArray out = new JSONArray();
         Object res = j.opt("results");
         if (res instanceof JSONArray) {
@@ -125,6 +126,30 @@ public class SonoraServer extends NanoHTTPD {
         }
         JSONObject r = new JSONObject();
         r.put("total", j.optInt("total", out.length()));
+        r.put("songs", out);
+        return r;
+    }
+
+    /* merge several search queries into one deduped track list (charts, artists) */
+    private JSONObject mix(String queryList, String by) throws Exception {
+        String filter = by == null ? "" : by.toLowerCase();
+        JSONArray out = new JSONArray();
+        java.util.Set<String> seen = new java.util.HashSet<>();
+        for (String one : URLDecoder.decode(queryList, "UTF-8").split("\\|")) {
+            if (one.trim().isEmpty()) continue;
+            JSONArray songs;
+            try { songs = search(one, "1").getJSONArray("songs"); }
+            catch (Exception ignored) { continue; }
+            for (int i = 0; i < songs.length() && out.length() < 300; i++) {
+                JSONObject s = songs.getJSONObject(i);
+                String id = s.optString("id");
+                if (id.isEmpty() || seen.contains(id)) continue;
+                if (!filter.isEmpty() && !s.optString("artist").toLowerCase().contains(filter)) continue;
+                seen.add(id);
+                out.put(s);
+            }
+        }
+        JSONObject r = new JSONObject();
         r.put("songs", out);
         return r;
     }

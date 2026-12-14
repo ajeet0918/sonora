@@ -64,11 +64,26 @@ function normSong(s) {
 
 async function apiSearch(q, page) {
   const j = await saavnCall({
-    __call: 'search.getResults', page, n: 20, q,
+    __call: 'search.getResults', page, n: 40, q,
     _format: 'json', _marker: 0, api_version: 4, ctx: 'web6dot0',
   });
   const list = Array.isArray(j.results) ? j.results : Object.values(j.results || {});
   return { total: j.total || list.length, songs: list.filter(Boolean).map(normSong) };
+}
+
+/* merge several search queries into one deduped track list (charts, artists) */
+async function apiMix(queries, filter) {
+  const pages = await Promise.all(queries.slice(0, 8).map(q =>
+    apiSearch(q, 1).catch(() => ({ songs: [] }))));
+  const seen = new Set();
+  const songs = [];
+  for (const p of pages) for (const s of p.songs) {
+    if (!s || !s.id || seen.has(s.id)) continue;
+    if (filter && !(s.artist || '').toLowerCase().includes(filter)) continue;
+    seen.add(s.id);
+    songs.push(s);
+  }
+  return { songs };
 }
 
 async function apiSuggest(q) {
@@ -278,6 +293,9 @@ const server = http.createServer(async (req, res) => {
     if (u.pathname === '/api/home') return json(res, await apiHome());
     if (u.pathname === '/api/playlist') return json(res, await apiPlaylist(u.searchParams.get('id') || ''));
     if (u.pathname === '/api/artist') return json(res, await apiArtistSongs(u.searchParams.get('id') || '', u.searchParams.get('page') || 1));
+    if (u.pathname === '/api/mix') return json(res, await apiMix(
+      decodeURIComponent(u.searchParams.get('q') || '').split('|').filter(Boolean),
+      (u.searchParams.get('by') || '').toLowerCase() || null));
     if (u.pathname.startsWith('/api/stream/')) return await apiStream(req, res, u);
     return serveStatic(res, u.pathname);
   } catch (e) {

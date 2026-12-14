@@ -73,8 +73,8 @@ function tintFromArt(url) {
 }
 
 /* ---------- track rendering ---------- */
-function cardHTML(s) {
-  return `<div class="card" data-id="${s.id}" data-raw='${rawAttr(s)}'>
+function cardHTML(s, shelf) {
+  return `<div class="card" data-id="${s.id}" ${shelf ? `data-shelf="${shelf}"` : ''} data-raw='${rawAttr(s)}'>
     <img loading="lazy" src="${esc(s.art)}" alt="">
     <div class="t">${esc(s.title)}</div>
     <div class="a">${esc(s.artist)}</div>
@@ -104,6 +104,7 @@ function bindTrackClicks(root) {
       const song = JSON.parse(decodeURIComponent(el.dataset.raw));
       if (e.target.closest('.act-like')) return like(song);
       if (e.target.closest('.act-add')) return openAddMenu(e.target.closest('.act-add'), song);
+      if (el.dataset.shelf) return showShelfBox(el.dataset.shelf, song.id);
       const group = [...el.parentElement.querySelectorAll('.card[data-id], .track[data-id]')].map(x => JSON.parse(decodeURIComponent(x.dataset.raw)));
       playGroup(group, group.findIndex(s => s.id === song.id));
     });
@@ -323,7 +324,7 @@ function setView(name, arg, fromBack) {
   if (!fromBack && curView !== null && !(curView === name && curArg === arg)) navStack.push([curView, curArg]);
   curView = name; curArg = arg;
   state.view = name;
-  document.querySelectorAll('.nav-item').forEach(b => b.classList.toggle('active', b.dataset.view === (name === 'playlist' || name === 'artist' || name === 'settings' ? 'library' : name)));
+  document.querySelectorAll('.nav-item').forEach(b => b.classList.toggle('active', b.dataset.view === (name === 'playlist' || name === 'artist' || name === 'settings' ? 'library' : name === 'chart' || name === 'shelf' ? 'home' : name)));
   $('#top-search-pill').classList.toggle('hidden', name !== 'search');
   $('#back-btn').classList.toggle('hidden', name === 'home');
   if (name === 'search') setTimeout(() => $('#search-input').focus(), 60);
@@ -331,6 +332,8 @@ function setView(name, arg, fromBack) {
 const RENDERERS = {
   home: () => showHome(), search: () => showSearch(), library: () => showLibrary(),
   playlist: arg => showPlaylist(arg), artist: arg => showArtist(arg),
+  chart: arg => showChart(arg),
+  shelf: arg => showShelfBox(arg[0], arg[1]),
   settings: () => showSettings(),
 };
 $('#btn-settings').addEventListener('click', () => { setView('settings'); showSettings(); });
@@ -373,23 +376,36 @@ async function artistsShelfHTML() {
       <div class="an">${esc(g.name)}</div><div class="aa">Artist</div>
     </div>`).join('')}</div></div>`;
 }
-function showArtist(i) {
+async function showArtist(i) {
   const g = (state.artists || [])[i];
   if (!g) return;
   setView('artist', i);
-  view.innerHTML = `
+  const hero = n => `
     <div class="pl-hero artist-hero">
       <img src="${esc(g.songs[0].art)}" alt="" class="round">
-      <div><div class="count">ARTIST</div><h1>${esc(g.name)}</h1><div class="a">${g.songs.length} popular tracks</div></div>
-    </div>
+      <div><div class="count">ARTIST</div><h1>${esc(g.name)}</h1><div class="a">${n} tracks · full library</div></div>
+    </div>`;
+  view.innerHTML = hero(g.songs.length) + '<div class="empty">Gathering every track…</div>';
+  let songs = (readCache('sonora-artist-' + g.name, 24 * 3600e3) || {}).songs;
+  if (!songs) {
+    const qs = [g.name, g.name + ' songs', g.name + ' hits', g.name + ' 2026', g.name + ' latest', g.name + ' romantic', g.name + ' live']
+      .map(s => encodeURIComponent(s)).join('%7C');
+    try {
+      const r = await api(`/api/mix?q=${qs}&by=${encodeURIComponent(g.name.toLowerCase())}`);
+      songs = r.songs.slice(0, 300);
+    } catch { songs = []; }
+    if (!songs.length) songs = g.songs;
+    writeCache('sonora-artist-' + g.name, { songs });
+  }
+  view.innerHTML = hero(songs.length) + `
     <div class="pl-actions">
       <button class="grad-btn" id="ar-play">▶ Play</button>
       <button class="ghost-btn" id="ar-shuf">⤮ Shuffle</button>
     </div>
-    <div class="tracks">${g.songs.map(s => trackHTML(s, 'artist')).join('')}</div>`;
+    <div class="tracks">${songs.map(s => trackHTML(s, 'artist')).join('')}</div>`;
   bindTrackClicks(view);
-  $('#ar-play').addEventListener('click', () => playGroup(g.songs, 0));
-  $('#ar-shuf').addEventListener('click', () => playGroup(g.songs, Math.floor(Math.random() * g.songs.length)));
+  $('#ar-play').addEventListener('click', () => playGroup(songs, 0));
+  $('#ar-shuf').addEventListener('click', () => playGroup(songs, Math.floor(Math.random() * songs.length)));
 }
 
 async function showHome() {
@@ -398,12 +414,12 @@ async function showHome() {
   if (!sections) {
     try { ({ sections } = await api('/api/home')); } catch {}
     if (!sections || !sections.length) {
-      // seed the home page from a few vibe searches when the chart call fails;
+      // seed the home page from chart + vibe searches when the chart call fails;
       // one dead search must not take the whole home down
-      const seeds = ['top hits 2026', 'lofi chill', 'party mix', 'romantic hindi songs', 'punjabi hits 2026', 'english pop hits', 'workout mix'];
-      sections = (await Promise.all(seeds.map(async q => {
-        try { return { title: q, songs: (await api('/api/search?q=' + encodeURIComponent(q))).songs.slice(0, 12) }; }
-        catch { return { title: q, songs: [] }; }
+      const seeds = [...CHARTS.map(c => [c[1][0], c[0]]), ['lofi chill', 'Chill Lofi'], ['party mix', 'Party Mix'], ['workout mix', 'Workout Mix']];
+      sections = (await Promise.all(seeds.map(async ([q, title]) => {
+        try { return { title, songs: (await api('/api/search?q=' + encodeURIComponent(q))).songs.slice(0, 12) }; }
+        catch { return { title, songs: [] }; }
       }))).filter(s => s.songs.length);
     }
     if (!sections) sections = [];
@@ -417,9 +433,11 @@ async function showHome() {
   let artists = '';
   try { artists = await artistsShelfHTML(); } catch {}
   for (const s of sections) if (s.songs.length) rows.push(shelfHTML(s.title, s.songs));
-  view.innerHTML = heroHTML() + rows.slice(0, 1).join('') + artists + rows.slice(1).join('');
+  view.innerHTML = heroHTML() + rows.slice(0, 1).join('') + chartsHTML() + artists + rows.slice(1).join('');
   bindTrackClicks(view);
   bindTiles(view);
+  view.querySelectorAll('.chart-card').forEach(el =>
+    el.addEventListener('click', () => showChart(+el.dataset.c)));
   view.querySelectorAll('.artist-card').forEach(el =>
     el.addEventListener('click', () => showArtist(+el.dataset.a)));
   view.querySelectorAll('.show-all').forEach(b => b.addEventListener('click', () => {
@@ -443,11 +461,40 @@ function tilesHTML(picks) {
       <span class="fab2"><svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg></span>
     </div>`).join('')}</div>`;
 }
+const SHELF_DB = {};
+let shelfSeq = 0;
 function shelfHTML(title, songs) {
+  const key = 'sh' + (++shelfSeq);
+  SHELF_DB[key] = { title, songs };
   const id = 'shelf' + Math.random().toString(36).slice(2, 8);
   return `<div class="row"><div class="row-head"><h2>${esc(title)}</h2>
     <button class="show-all" data-target="${id}">Show all</button></div>
-    <div class="cards scroller" id="${id}">${songs.map(cardHTML).join('')}</div></div>`;
+    <div class="cards scroller" id="${id}">${songs.map(s => cardHTML(s, key)).join('')}</div></div>`;
+}
+function showShelfBox(key, songId) {
+  const sh = SHELF_DB[key];
+  if (!sh) { setView('home'); return showHome(); }
+  setView('shelf', [key, songId]);
+  const i = Math.max(0, sh.songs.findIndex(s => s.id === songId));
+  const s = sh.songs[i];
+  view.innerHTML = `
+    <div class="pl-hero">
+      <img src="${esc(s.art)}" alt="">
+      <div><div class="count">${esc(sh.title)}</div><h1>${esc(s.title)}</h1>
+      <div class="a">${esc(s.artist)} · ${sh.songs.length} songs in this mix</div></div>
+    </div>
+    <div class="pl-actions">
+      <button class="grad-btn" id="sb-play">▶ Play</button>
+      <button class="ghost-btn" id="sb-shuf">Shuffle</button>
+    </div>
+    <div class="tracks">${sh.songs.map(x => trackHTML(x, key)).join('')}</div>`;
+  bindTrackClicks(view);
+  $('#sb-play').addEventListener('click', () => playGroup(sh.songs, i));
+  $('#sb-shuf').addEventListener('click', () => {
+    const a = sh.songs.slice();
+    for (let k = a.length - 1; k > 0; k--) { const j = Math.random() * (k + 1) | 0;[a[k], a[j]] = [a[j], a[k]]; }
+    playGroup(a, 0);
+  });
 }
 function bindTiles(root) {
   root.querySelectorAll('.tile').forEach(el => el.addEventListener('click', e => {
@@ -468,6 +515,58 @@ function heroHTML() {
 }
 function rowHTML(title, cards) {
   return `<div class="row"><h2>${esc(title)}</h2><div class="cards">${cards.join('')}</div></div>`;
+}
+
+/* ---------- charts (each merges several searches into one big list) ---------- */
+const CHARTS = [
+  ['New Releases Hindi', ['new hindi songs 2026', 'latest hindi songs', 'hindi hits 2026', 'trending hindi songs'], '#8b5cf6,#ff4d8d'],
+  ['Top 100 Hindi', ['top hindi songs', 'best hindi songs all time', 'hindi hits', 'bollywood hits 2026', 'trending bollywood songs'], '#f59e0b,#ef4444'],
+  ['Worldwide Top 5000', ['top english hits 2026', 'global pop hits', 'billboard hot hits', 'english hits 2025', 'trending english songs'], '#06b6d4,#8b5cf6'],
+  ['New Releases English', ['new english songs 2026', 'latest english songs', 'new pop releases 2026', 'fresh english hits'], '#10b981,#0ea5e9'],
+  ['Punjabi Top 100', ['top punjabi songs 2026', 'punjabi hits', 'latest punjabi songs', 'punjabi pop 2026'], '#ec4899,#f97316'],
+  ['Romantic Hindi', ['romantic hindi songs', 'love songs hindi', 'mood romantic hindi', 'slow songs hindi'], '#e11d48,#8b5cf6'],
+];
+function chartsHTML() {
+  return `<div class="row"><h2>Charts for you</h2><div class="charts">${CHARTS.map(([t, , g], i) => `
+    <div class="chart-card" data-c="${i}" style="background:linear-gradient(135deg,${g})">
+      <span class="cc-tag">SONORA CHART</span>
+      <span class="cc-title">${esc(t)}</span>
+      <span class="cc-sub">Updated daily</span>
+    </div>`).join('')}</div></div>`;
+}
+function chartHero(title, g) {
+  return `<div class="pl-hero">
+    <span class="pl-swatch big" style="display:grid;place-items:center;font-size:54px;background:linear-gradient(135deg,${g});border-radius:16px">♫</span>
+    <div><div class="count">SONORA CHART</div><h1>${esc(title)}</h1><div class="a">Trending now · straight from the clouds</div></div>
+  </div>`;
+}
+async function showChart(i) {
+  const [title, qs, g] = CHARTS[i];
+  setView('chart', i);
+  view.innerHTML = chartHero(title, g) + '<div class="empty">Loading chart…</div>';
+  let songs = (readCache('sonora-chart-' + i, 3 * 3600e3) || {}).songs;
+  if (!songs) {
+    try {
+      const r = await api('/api/mix?q=' + encodeURIComponent(qs.join('|')));
+      songs = r.songs.slice(0, 150);
+      writeCache('sonora-chart-' + i, { songs });
+    } catch { songs = []; }
+  }
+  view.innerHTML = chartHero(title, g) + `
+    <div class="pl-actions">
+      <button class="grad-btn" id="ch-play">▶ Play</button>
+      <button class="ghost-btn" id="ch-shuf">Shuffle</button>
+    </div>
+    ${songs.length ? `<div class="tracks">${songs.map(s => trackHTML(s, 'chart')).join('')}</div>`
+      : `<div class="empty"><span class="big-emoji">📡</span>Couldn't load this chart — check your connection.</div>`}`;
+  bindTrackClicks(view);
+  $('#ch-play').addEventListener('click', () => songs.length && playGroup(songs, 0));
+  $('#ch-shuf').addEventListener('click', () => {
+    if (!songs.length) return;
+    const a = songs.slice();
+    for (let k = a.length - 1; k > 0; k--) { const j = Math.random() * (k + 1) | 0;[a[k], a[j]] = [a[j], a[k]]; }
+    playGroup(a, 0);
+  });
 }
 
 const GENRES = [
