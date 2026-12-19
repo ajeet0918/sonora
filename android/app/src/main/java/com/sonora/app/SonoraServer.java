@@ -8,10 +8,18 @@ import java.io.InputStreamReader;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.net.URLDecoder;
+import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.text.Normalizer;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 import javax.crypto.Cipher;
 import javax.crypto.spec.SecretKeySpec;
@@ -24,6 +32,7 @@ import org.json.JSONObject;
 public class SonoraServer extends NanoHTTPD {
     static final int PORT = 8569;
     private static final String SAAVN = "https://www.jiosaavn.com/api.php";
+    private static final String ITUNES = "https://itunes.apple.com";
     private final AssetManager assets;
 
     SonoraServer(AssetManager assets) {
@@ -37,9 +46,13 @@ public class SonoraServer extends NanoHTTPD {
         Map<String, String> q = session.getParms();
         try {
             if ("/api/search".equals(path)) return json(search(q.getOrDefault("q", ""), q.getOrDefault("page", "1")));
+            if ("/api/artists".equals(path)) return json(artists(q.getOrDefault("q", "")));
+            if ("/api/artist".equals(path)) return json(artistDetail(q.getOrDefault("q", ""), q.getOrDefault("name", "")));
             if ("/api/mix".equals(path)) return json(mix(q.getOrDefault("q", ""), q.getOrDefault("by", "")));
             if ("/api/suggest".equals(path)) return json(suggest(q.getOrDefault("q", "")));
             if ("/api/lyrics".equals(path)) return json(lyrics(q.getOrDefault("t", ""), q.getOrDefault("a", "")));
+            if ("/api/podcasts".equals(path)) return podcasts(q.getOrDefault("q", ""));
+            if ("/api/podcast".equals(path)) return podcastFeed(q.getOrDefault("feed", ""));
             if ("/api/home".equals(path)) return json(home());
             if (path != null && path.startsWith("/api/stream/")) return stream(session);
             return asset(path);
@@ -79,11 +92,52 @@ public class SonoraServer extends NanoHTTPD {
         return u.replace("-50x50.", "-500x500.").replace("-150x150.", "-500x500.");
     }
 
+    private static List<String> artistMapNames(JSONObject mi, String key) {
+        List<String> names = new ArrayList<>();
+        if (mi == null) return names;
+        JSONObject map = mi.optJSONObject("artistMap");
+        if (map == null) return names;
+        JSONArray rows = map.optJSONArray(key);
+        if (rows == null) return names;
+        for (int i = 0; i < rows.length(); i++) {
+            JSONObject row = rows.optJSONObject(i);
+            if (row == null) continue;
+            String name = row.optString("name", "");
+            if (!name.isEmpty()) names.add(name);
+        }
+        return names;
+    }
+
+    private static String joinNames(List<String> names) {
+        StringBuilder sb = new StringBuilder();
+        for (String name : names) {
+            if (sb.length() > 0) sb.append(", ");
+            sb.append(name);
+        }
+        return sb.toString();
+    }
+
     private static JSONObject normSong(JSONObject s) {
         try {
             JSONObject mi = s.optJSONObject("more_info");
             if (mi == null) mi = new JSONObject();
-            String artist = mi.optString("primary_artists", mi.optString("singers", s.optString("artist", "")));
+            String artist = joinNames(artistMapNames(mi, "primary_artists"));
+            if (artist.isEmpty()) {
+                JSONArray legacy = mi.optJSONArray("primary_artists");
+                if (legacy != null) {
+                    List<String> names = new ArrayList<>();
+                    for (int i = 0; i < legacy.length(); i++) {
+                        JSONObject row = legacy.optJSONObject(i);
+                        if (row == null) continue;
+                        String name = row.optString("name", "");
+                        if (!name.isEmpty()) names.add(name);
+                    }
+                    artist = joinNames(names);
+                }
+            }
+            if (artist.isEmpty()) {
+                artist = mi.optString("primary_artists", mi.optString("singers", s.optString("artist", "")));
+            }
             if (artist.isEmpty()) {
                 String sub = s.optString("subtitle", "");
                 artist = sub.split(" - ")[0];
@@ -92,6 +146,7 @@ public class SonoraServer extends NanoHTTPD {
             o.put("id", s.optString("id"));
             o.put("title", dec(s.optString("title", "")));
             o.put("artist", dec(artist));
+            o.put("featured", dec(joinNames(artistMapNames(mi, "featured_artists"))));
             o.put("album", dec(mi.optString("album", "")));
             o.put("art", bigArt(s.optString("image", "")));
             o.put("duration", Integer.parseInt(mi.optString("duration", "0")));
@@ -104,7 +159,15 @@ public class SonoraServer extends NanoHTTPD {
     }
 
     private JSONObject search(String query, String page) throws Exception {
-        JSONObject j = new JSONObject(saavnCall("__call=search.getResults&page=" + page + "&n=40&q=" + URLDecoder.decode(query, "UTF-8").replace(" ", "%20")));
+        return runSearch(URLDecoder.decode(query, "UTF-8").replace(" ", "%20"), page);
+    }
+
+    private JSONObject searchEncoded(String query, String page) throws Exception {
+        return runSearch(URLEncoder.encode(query, "UTF-8"), page);
+    }
+
+    private JSONObject runSearch(String queryParam, String page) throws Exception {
+        JSONObject j = new JSONObject(saavnCall("__call=search.getResults&page=" + page + "&n=40&q=" + queryParam));
         JSONArray out = new JSONArray();
         Object res = j.opt("results");
         if (res instanceof JSONArray) {
@@ -134,7 +197,6 @@ public class SonoraServer extends NanoHTTPD {
     private JSONObject mix(String queryList, String by) throws Exception {
         String filter = by == null ? "" : by.toLowerCase();
         JSONArray out = new JSONArray();
-        java.util.Set<String> seen = new java.util.HashSet<>();
         for (String one : URLDecoder.decode(queryList, "UTF-8").split("\\|")) {
             if (one.trim().isEmpty()) continue;
             JSONArray songs;
@@ -142,10 +204,8 @@ public class SonoraServer extends NanoHTTPD {
             catch (Exception ignored) { continue; }
             for (int i = 0; i < songs.length() && out.length() < 300; i++) {
                 JSONObject s = songs.getJSONObject(i);
-                String id = s.optString("id");
-                if (id.isEmpty() || seen.contains(id)) continue;
+                if (s.optString("id").isEmpty() || alreadyListed(out, s)) continue;
                 if (!filter.isEmpty() && !s.optString("artist").toLowerCase().contains(filter)) continue;
-                seen.add(id);
                 out.put(s);
             }
         }
@@ -170,6 +230,231 @@ public class SonoraServer extends NanoHTTPD {
             }
         }
         return new JSONObject().put("suggestions", out);
+    }
+
+    /* ---------- artist discovery ---------- */
+    private static String normalizeText(String value) {
+        if (value == null) return "";
+        return Normalizer.normalize(value, Normalizer.Form.NFKD)
+                .toLowerCase(Locale.ROOT)
+                .replace("&", " and ")
+                .replaceAll("[^\\p{L}\\p{N}]+", " ")
+                .trim();
+    }
+
+    private static List<String> splitArtists(String value) {
+        List<String> parts = new ArrayList<>();
+        if (value == null) return parts;
+        for (String part : value.split("(?i)(?:\\s*,\\s*|\\s*&\\s*|\\b(?:feat|ft)\\b\\.?\\s*|\\bwith\\b\\s*)")) {
+            String p = part.trim();
+            if (!p.isEmpty()) parts.add(p);
+        }
+        return parts;
+    }
+
+    private static boolean artistMatches(String artistValue, String wanted) {
+        String target = normalizeText(wanted);
+        if (target.isEmpty()) return false;
+        for (String part : splitArtists(artistValue)) {
+            if (normalizeText(part).equals(target)) return true;
+        }
+        return false;
+    }
+
+    /**
+     * The provider repeats one recording under several ids, bills its artists
+     * differently per copy and disagrees on length by a few seconds, so id is
+     * not a usable identity. Mirrors isSameRecording in web/sonora-core.js,
+     * including its windows: DEDUPE_TOLERANCE_S (5) for an identical lineup,
+     * SUBSET_TOLERANCE_S (2) when one lineup is contained in the other.
+     * A change to either rule must be made in both places.
+     */
+    private static final int DEDUPE_TOLERANCE_S = 5;
+    private static final int SUBSET_TOLERANCE_S = 2;
+
+    private static Set<String> normalizedLineup(JSONObject song) {
+        Set<String> names = new HashSet<>();
+        for (String part : splitArtists(song.optString("artist", ""))) {
+            String n = normalizeText(part);
+            if (!n.isEmpty()) names.add(n);
+        }
+        return names;
+    }
+
+    private static boolean isSameRecording(JSONObject a, JSONObject b) {
+        if (a == null || b == null) return false;
+        String titleA = normalizeText(a.optString("title", ""));
+        if (titleA.isEmpty() || !titleA.equals(normalizeText(b.optString("title", "")))) return false;
+        int gap = Math.abs(a.optInt("duration", 0) - b.optInt("duration", 0));
+        Set<String> namesA = normalizedLineup(a);
+        Set<String> namesB = normalizedLineup(b);
+        if (namesA.equals(namesB)) return !namesA.isEmpty() && gap <= DEDUPE_TOLERANCE_S;
+        if (gap > SUBSET_TOLERANCE_S) return false;
+        Set<String> small = namesA.size() <= namesB.size() ? namesA : namesB;
+        Set<String> big = namesA.size() <= namesB.size() ? namesB : namesA;
+        if (small.isEmpty()) return namesA.size() == namesB.size();
+        return big.containsAll(small);
+    }
+
+    private static boolean alreadyListed(JSONArray listed, JSONObject song) {
+        for (int i = 0; i < listed.length(); i++) {
+            if (isSameRecording(listed.optJSONObject(i), song)) return true;
+        }
+        return false;
+    }
+
+    private static void collectArtistCards(JSONArray data, List<JSONObject> cards, Set<String> seen) throws Exception {
+        if (data == null) return;
+        for (int i = 0; i < data.length(); i++) {
+            JSONObject row = data.optJSONObject(i);
+            if (row == null) continue;
+            String id = row.optString("id", "");
+            String name = dec(row.optString("title", row.optString("name", "")));
+            if (id.isEmpty() || name.isEmpty() || !seen.add(id)) continue;
+            JSONObject card = new JSONObject();
+            card.put("id", id);
+            card.put("name", name);
+            card.put("image", bigArt(row.optString("image", "")));
+            cards.add(card);
+        }
+    }
+
+    private JSONObject artists(String query) throws Exception {
+        JSONArray out = new JSONArray();
+        if (query == null || query.trim().isEmpty()) return new JSONObject().put("artists", out);
+
+        JSONObject j = new JSONObject(saavnCall("__call=autocomplete.get&query=" + URLEncoder.encode(query, "UTF-8")));
+        List<JSONObject> cards = new ArrayList<>();
+        Set<String> seen = new HashSet<>();
+        JSONObject artistsBlock = j.optJSONObject("artists");
+        collectArtistCards(artistsBlock == null ? null : artistsBlock.optJSONArray("data"), cards, seen);
+        JSONObject topBlock = j.optJSONObject("topquery");
+        JSONArray topData = topBlock == null ? null : topBlock.optJSONArray("data");
+        if (topData != null) {
+            JSONArray topArtists = new JSONArray();
+            for (int i = 0; i < topData.length(); i++) {
+                JSONObject row = topData.optJSONObject(i);
+                if (row == null) continue;
+                String type = row.optString("type", row.optString("entity_type", ""));
+                if ("artist".equals(type)) topArtists.put(row);
+            }
+            collectArtistCards(topArtists, cards, seen);
+        }
+
+        String target = normalizeText(query);
+        JSONObject best = null;
+        String bestSegment = null;
+        int bestParts = Integer.MAX_VALUE;
+        for (JSONObject card : cards) {
+            List<String> parts = splitArtists(card.optString("name", ""));
+            for (String part : parts) {
+                if (normalizeText(part).equals(target) && parts.size() < bestParts) {
+                    best = card;
+                    bestSegment = part;
+                    bestParts = parts.size();
+                }
+            }
+        }
+
+        JSONArray songs = new JSONArray();
+        try { songs = searchEncoded(query, "1").optJSONArray("songs"); } catch (Exception ignored) { }
+        JSONObject songMatch = null;
+        String songSegment = null;
+        for (int i = 0; i < songs.length(); i++) {
+            JSONObject song = songs.optJSONObject(i);
+            if (song == null) continue;
+            for (String part : splitArtists(song.optString("artist", ""))) {
+                if (normalizeText(part).equals(target)) {
+                    songMatch = song;
+                    songSegment = part;
+                    break;
+                }
+            }
+            if (songMatch != null) break;
+        }
+
+        JSONObject primary = new JSONObject();
+        primary.put("id", best == null ? "" : best.optString("id", ""));
+        primary.put("name", songSegment != null ? songSegment : (bestSegment != null ? bestSegment : query));
+        primary.put("image", best != null ? best.optString("image", "") : (songMatch == null ? "" : songMatch.optString("art", "")));
+        out.put(primary);
+        for (JSONObject card : cards) {
+            if (out.length() >= 6) break;
+            if (card == best || normalizeText(card.optString("name", "")).equals(target)) continue;
+            out.put(card);
+        }
+        return new JSONObject().put("artists", out);
+    }
+
+    private JSONObject artistDetail(String q, String name) throws Exception {
+        String query = name != null && !name.trim().isEmpty() ? name.trim() : (q == null ? "" : q.trim());
+        if (query.isEmpty()) {
+            JSONObject emptyArtist = new JSONObject();
+            emptyArtist.put("id", "");
+            emptyArtist.put("name", "");
+            emptyArtist.put("image", "");
+            return new JSONObject().put("artist", emptyArtist).put("songs", new JSONArray());
+        }
+
+        JSONArray cardList = artists(query).optJSONArray("artists");
+        JSONObject artist;
+        if (cardList != null && cardList.length() > 0) {
+            artist = cardList.getJSONObject(0);
+        } else {
+            artist = new JSONObject();
+            artist.put("id", "");
+            artist.put("name", query);
+            artist.put("image", "");
+        }
+
+        Set<String> targets = new LinkedHashSet<>();
+        for (String part : splitArtists(artist.optString("name", ""))) targets.add(normalizeText(part));
+        if (q != null && !q.trim().isEmpty()) targets.add(normalizeText(q.trim()));
+        targets.add(normalizeText(query));
+
+        Set<String> searches = new LinkedHashSet<>();
+        searches.add(query);
+        searches.add(query + " songs");
+        searches.add(query + " hits");
+        searches.add(query + " best songs");
+        searches.add(query + " popular songs");
+        if (q != null && !q.trim().isEmpty()) searches.add(q.trim());
+
+        // Two pages per term: the provider only ranks a fraction of an artist's
+        // catalogue on the first page. Fetched in parallel, as in server.js.
+        List<String> terms = new ArrayList<>(searches);
+        if (terms.size() > 6) terms = terms.subList(0, 6);
+        List<java.util.concurrent.Future<JSONArray>> jobs = new ArrayList<>();
+        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(4);
+        try {
+            for (final String term : terms) {
+                for (final String page : new String[] { "1", "2" }) {
+                    jobs.add(pool.submit(() -> searchEncoded(term, page).optJSONArray("songs")));
+                }
+            }
+        } finally {
+            pool.shutdown();
+        }
+
+        JSONArray songs = new JSONArray();
+        for (java.util.concurrent.Future<JSONArray> job : jobs) {
+            JSONArray page;
+            try { page = job.get(20, java.util.concurrent.TimeUnit.SECONDS); }
+            catch (Exception ignored) { continue; }
+            if (page == null) continue;
+            for (int i = 0; i < page.length(); i++) {
+                JSONObject song = page.optJSONObject(i);
+                if (song == null) continue;
+                if (song.optString("id", "").isEmpty() || alreadyListed(songs, song)) continue;
+                boolean matches = false;
+                for (String target : targets) {
+                    if (artistMatches(song.optString("artist", ""), target)
+                            || artistMatches(song.optString("featured", ""), target)) { matches = true; break; }
+                }
+                if (matches) songs.put(song);
+            }
+        }
+        return new JSONObject().put("artist", artist).put("songs", songs);
     }
 
     private JSONObject home() throws org.json.JSONException {
@@ -287,11 +572,17 @@ public class SonoraServer extends NanoHTTPD {
         }
     }
 
-    /** NanoHTTPD's Status enum lacks 206/416, but Response accepts any IStatus. */
+    /**
+     * NanoHTTPD's Status enum lacks 206/416, but Response accepts any IStatus.
+     * NanoHTTPD writes the status line as "HTTP/1.1" + getDescription(), never
+     * the numeric code, so the description must carry it ("206 Partial
+     * Content") or clients see a malformed line and fall back to 200 — which
+     * makes an audio element refuse to seek.
+     */
     private static class StatusLine implements Response.IStatus {
         private final int code; private final String desc;
         StatusLine(int code, String desc) { this.code = code; this.desc = desc; }
-        @Override public String getDescription() { return desc; }
+        @Override public String getDescription() { return code + " " + desc; }
         @Override public int getRequestStatus() { return code; }
     }
 
@@ -322,6 +613,60 @@ public class SonoraServer extends NanoHTTPD {
             return r;
         } catch (Exception e) {
             return newFixedLengthResponse(Response.Status.NOT_FOUND, "text/plain", "not found");
+        }
+    }
+
+    /* ---------- podcasts: Apple's free directory plus each show's own RSS feed ---------- */
+    private Response podcasts(String term) {
+        String t = term == null ? "" : term.trim();
+        if (t.isEmpty()) return jsonBody("{\"results\":[]}");
+        try {
+            JSONArray rows = new JSONObject(httpGet(ITUNES + "/search?term=" + URLEncoder.encode(t, "UTF-8")
+                    + "&media=podcast&limit=25")).optJSONArray("results");
+            return jsonBody("{\"results\":" + (rows == null ? "[]" : rows.toString()) + "}");
+        } catch (Exception e) {
+            return jsonBody("{\"results\":[],\"error\":\"directory-unavailable\"}");
+        }
+    }
+
+    // The relay exists because podcast hosts send no CORS headers, and the shared
+    // core parses the returned XML on both platforms. The feed url is caller
+    // supplied and this device fetches it, so internal hosts are refused first.
+    private Response podcastFeed(String feed) {
+        if (!isSafeFeedUrl(feed)) {
+            return newFixedLengthResponse(Response.Status.BAD_REQUEST, "application/json; charset=utf-8", "{\"error\":\"unsafe-feed\"}");
+        }
+        try {
+            String xml = httpGet(feed);
+            if (xml.length() > 4_000_000) xml = xml.substring(0, 4_000_000);
+            return newFixedLengthResponse(Response.Status.OK, "application/rss+xml; charset=utf-8", xml);
+        } catch (Exception e) {
+            Response r = newFixedLengthResponse(Response.Status.INTERNAL_ERROR, "application/json; charset=utf-8", "{\"error\":\"feed-unavailable\"}");
+            r.setStatus(new StatusLine(502, "Bad Gateway"));
+            return r;
+        }
+    }
+
+    private Response jsonBody(String body) {
+        return newFixedLengthResponse(Response.Status.OK, "application/json; charset=utf-8", body);
+    }
+
+    // Mirrors SonoraCore.isSafeFeedUrl minus the suite-only loopback exception;
+    // production refuses loopback because the server runs on the phone itself.
+    private static boolean isSafeFeedUrl(String url) {
+        try {
+            URL u = new URL(url.trim());
+            String proto = u.getProtocol().toLowerCase(Locale.US);
+            if (!"http".equals(proto) && !"https".equals(proto)) return false;
+            String host = u.getHost().toLowerCase(Locale.US).replaceAll("^\\[|\\]$", "");
+            if (host.isEmpty() || host.contains(":") || host.matches("^\\d+$")) return false;
+            if (host.matches("(^|\\.)(localhost|local|internal|intranet|home\\.arpa)$")) return false;
+            if ("localhost".equals(host) || "127.0.0.1".equals(host) || "0.0.0.0".equals(host)) return false;
+            if (host.matches("^(10\\.|169\\.254\\.|192\\.168\\.|198\\.1[89]\\.|255\\.|240\\.|224\\.|192\\.0\\.0\\.).*")) return false;
+            if (host.matches("^172\\.(1[6-9]|2\\d|3[01])\\..*")) return false;
+            return !host.matches("^100\\.(6[4-9]|[7-9]\\d|1[01]\\d|12[0-7])\\..*");
+        } catch (Exception e) {
+            return false;
         }
     }
 

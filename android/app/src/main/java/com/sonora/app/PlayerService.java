@@ -48,6 +48,13 @@ public class PlayerService extends Service {
             s.setJavaScriptEnabled(true);
             s.setDomStorageEnabled(true);
             s.setMediaPlaybackRequiresUserGesture(false);
+            // Without these the UI inherits the system font scale and renders
+            // zoomed-in, and pinch gestures leave the app stuck oversized.
+            s.setTextZoom(100);
+            s.setUseWideViewPort(true);
+            s.setLoadWithOverviewMode(true);
+            s.setSupportZoom(false);
+            s.setBuiltInZoomControls(false);
             WebView.setWebContentsDebuggingEnabled(true);
             w.setWebViewClient(new WebViewClient());
             w.addJavascriptInterface(new Bridge(), "Sonora");

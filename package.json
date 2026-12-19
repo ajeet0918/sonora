@@ -4,6 +4,7 @@
   "private": true,
   "description": "Hybrid JioSaavn + YouTube music player",
   "scripts": {
-    "start": "node --openssl-legacy-provider server.js"
+    "start": "node --openssl-legacy-provider server.js",
+    "test": "node --test tests/*.test.js"
   }
 }
