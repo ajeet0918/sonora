@@ -5,10 +5,19 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const { spawn } = require('child_process');
+// Recording identity lives in the shared frontend core so the servers, the Android
+// asset relay and the WebView can never disagree about what a duplicate is.
+const { normalizeText, splitArtists, artistMatches, isSameRecording, isSafeFeedUrl } = require('./web/sonora-core.js');
 
-const PORT = 8569;
+const PORT = Number(process.env.SONORA_PORT) || 8569;
 const WEB = path.join(__dirname, 'web');
-const SAAVN = 'https://www.jiosaavn.com/api.php';
+const SAAVN = process.env.SONORA_SAAVN_URL || 'https://www.jiosaavn.com/api.php';
+// Podcasts come from Apple's free, key-less directory: it maps a search to the
+// show's own RSS feed, and the feed's enclosures are ordinary range-seekable
+// audio files, which is why no yt-dlp or device-side binary is needed.
+const ITUNES = process.env.SONORA_ITUNES_URL || 'https://itunes.apple.com';
+// Test-only: the suite serves a feed from 127.0.0.1. Production leaves unset.
+const FEED_ALLOW_LOOPBACK = process.env.SONORA_FEED_ALLOW_LOOPBACK === '1';
 const SAAVN_HDRS = {
   Origin: 'https://www.jiosaavn.com',
   Referer: 'https://www.jiosaavn.com/',
@@ -44,13 +53,28 @@ function bigArt(url) {
   return (url || '').replace(/-50x50\./, '-500x500.').replace(/-150x150\./, '-500x500.');
 }
 
+function isAlreadyListed(songs, song) {
+  return songs.some(kept => isSameRecording(kept, song));
+}
+
+function artistMapNames(mi, key) {
+  const map = mi.artistMap || {};
+  const rows = Array.isArray(map[key]) ? map[key] : [];
+  return rows.map(a => (a && a.name) || '').filter(Boolean);
+}
+
 function normSong(s) {
   const mi = s.more_info || {};
+  const mapped = artistMapNames(mi, 'primary_artists');
+  const legacy = Array.isArray(mi.primary_artists)
+    ? mi.primary_artists.map(a => (a && a.name) || '').filter(Boolean)
+    : [];
   return {
     id: s.id,
     title: decodeEntities(s.title || ''),
-    artist: decodeEntities(mi.primary_artists || mi.singers || s.artist
-      || (s.subtitle || '').split(' - ')[0] || (mi.music || '').split(',')[0]),
+    artist: decodeEntities(mapped.join(', ') || legacy.join(', ') || mi.primary_artists || mi.singers || s.artist
+      || (s.subtitle || '').split(' - ')[0] || (mi.music || '').split(',')[0] || ''),
+    featured: decodeEntities(artistMapNames(mi, 'featured_artists').join(', ')),
     album: decodeEntities(mi.album || ''),
     albumId: mi.album_id || '',
     art: bigArt(s.image),
@@ -75,15 +99,37 @@ async function apiSearch(q, page) {
 async function apiMix(queries, filter) {
   const pages = await Promise.all(queries.slice(0, 8).map(q =>
     apiSearch(q, 1).catch(() => ({ songs: [] }))));
-  const seen = new Set();
   const songs = [];
   for (const p of pages) for (const s of p.songs) {
-    if (!s || !s.id || seen.has(s.id)) continue;
+    if (!s || !s.id || isAlreadyListed(songs, s)) continue;
     if (filter && !(s.artist || '').toLowerCase().includes(filter)) continue;
-    seen.add(s.id);
     songs.push(s);
   }
   return { songs };
+}
+
+async function apiPodcasts(q) {
+  const term = String(q || '').trim();
+  if (!term) return { results: [] };
+  const u = new URL(ITUNES + '/search');
+  u.searchParams.set('term', term);
+  u.searchParams.set('media', 'podcast');
+  u.searchParams.set('limit', '25');
+  const r = await fetch(u, { headers: SAAVN_HDRS, signal: AbortSignal.timeout(15000) }).catch(() => null);
+  if (!r || !r.ok) return { results: [], error: 'directory-unavailable' };
+  const j = await r.json().catch(() => ({}));
+  return { results: Array.isArray(j.results) ? j.results : [] };
+}
+
+// The relay exists because podcast hosts do not send CORS headers; the shared
+// core parses the returned XML on both desktop and Android.
+async function apiPodcastFeed(feed) {
+  if (!isSafeFeedUrl(feed, { allowLoopback: FEED_ALLOW_LOOPBACK })) {
+    return { error: 'unsafe-feed', status: 400 };
+  }
+  const r = await fetch(feed, { headers: SAAVN_HDRS, signal: AbortSignal.timeout(20000) }).catch(() => null);
+  if (!r || !r.ok) return { error: 'feed-unavailable', status: 502 };
+  return { xml: (await r.text()).slice(0, 4e6) };
 }
 
 async function apiSuggest(q) {
@@ -94,6 +140,52 @@ async function apiSuggest(q) {
   // response keys are lowercase; topquery holds the "best match" rows
   const rows = [...((j.topquery || {}).data || []), ...((j.songs || {}).data || [])];
   return { suggestions: [...new Set(rows.map(t => decodeEntities(t.title)).filter(Boolean))].slice(0, 8) };
+}
+
+async function apiArtists(q) {
+  const query = (q || '').trim();
+  if (!query) return { artists: [] };
+
+  const j = await saavnCall({
+    __call: 'autocomplete.get', query,
+    _format: 'json', _marker: 0, api_version: 4, ctx: 'web6dot0',
+  });
+  const top = ((j.topquery || {}).data || []).filter(t =>
+    t && (t.type === 'artist' || t.entity_type === 'artist'));
+  const rows = [...((j.artists || {}).data || []), ...top];
+  const seen = new Set();
+  const cards = [];
+  for (const row of rows) {
+    const id = String(row.id || '');
+    const name = decodeEntities(row.title || row.name || '');
+    if (!id || !name || seen.has(id)) continue;
+    seen.add(id);
+    cards.push({ id, name, image: bigArt(row.image || '') });
+  }
+
+  const target = normalizeText(query);
+  const matching = cards
+    .filter(card => splitArtists(card.name).some(part => normalizeText(part) === target))
+    .sort((a, b) => splitArtists(a.name).length - splitArtists(b.name).length);
+  const best = matching[0] || null;
+
+  const songs = (await apiSearch(query, 1).catch(() => ({ songs: [] }))).songs;
+  const songMatch = songs.find(song => artistMatches(song.artist, query)) || null;
+  const cleanName = (songMatch && splitArtists(songMatch.artist).find(part => normalizeText(part) === target))
+    || (best && splitArtists(best.name).find(part => normalizeText(part) === target))
+    || query;
+
+  const artists = [{
+    id: best ? best.id : '',
+    name: cleanName,
+    image: (best && best.image) || (songMatch && songMatch.art) || '',
+  }];
+  for (const card of cards) {
+    if (artists.length >= 6) break;
+    if (card === best || normalizeText(card.name) === target) continue;
+    artists.push(card);
+  }
+  return { artists };
 }
 
 async function apiLyrics(t, a) {
@@ -145,13 +237,36 @@ async function apiPlaylist(id) {
   };
 }
 
-async function apiArtistSongs(id, page) {
-  const j = await saavnCall({
-    __call: 'artist.gettopsongs', artist_id: id, page, n: 20, lang: 'all',
-    _format: 'json', _marker: 0, api_version: 4, ctx: 'web6dot0',
-  });
-  const list = (j.songs && j.songs.data) || [];
-  return { songs: list.map(normSong) };
+async function apiArtistDetail(q, name) {
+  const query = (name || q || '').trim();
+  if (!query) return { artist: { id: '', name: '', image: '' }, songs: [] };
+
+  const cards = await apiArtists(query).catch(() => ({ artists: [] }));
+  const artist = cards.artists[0] || { id: '', name: query, image: '' };
+
+  const targets = [...new Set([
+    ...splitArtists(artist.name),
+    normalizeText(q),
+    normalizeText(query),
+  ].filter(Boolean))];
+  const searches = [...new Set([
+    query, `${query} songs`, `${query} hits`, `${query} best songs`, `${query} popular songs`, q,
+  ].filter(Boolean))].slice(0, 6);
+  const jobs = [];
+  for (const term of searches) {
+    for (const page of [1, 2]) jobs.push(apiSearch(term, page).catch(() => ({ songs: [] })));
+  }
+  const pages = await Promise.all(jobs);
+  const songs = [];
+  for (const page of pages) {
+    for (const song of page.songs) {
+      if (!song || !song.id || isAlreadyListed(songs, song)) continue;
+      if (!targets.some(target => artistMatches(song.artist, target)
+        || artistMatches(song.featured, target))) continue;
+      songs.push(song);
+    }
+  }
+  return { artist, songs };
 }
 
 // googlevideo rejects open-ended ranges and windows larger than ~1MB; fetch in chunks.
@@ -288,11 +403,20 @@ const server = http.createServer(async (req, res) => {
   const u = new URL(req.url, `http://localhost:${PORT}`);
   try {
     if (u.pathname === '/api/search') return json(res, await apiSearch(u.searchParams.get('q') || '', u.searchParams.get('page') || 1));
+    if (u.pathname === '/api/artists') return json(res, await apiArtists(u.searchParams.get('q') || ''));
     if (u.pathname === '/api/suggest') return json(res, await apiSuggest(u.searchParams.get('q') || ''));
+    if (u.pathname === '/api/podcasts') return json(res, await apiPodcasts(u.searchParams.get('q') || ''));
+    if (u.pathname === '/api/podcast') {
+      const feed = await apiPodcastFeed(u.searchParams.get('feed') || '');
+      if (feed.error) { res.statusCode = feed.status; return res.end(JSON.stringify(feed)); }
+      res.setHeader('Content-Type', 'application/rss+xml; charset=utf-8');
+      return res.end(feed.xml);
+    }
     if (u.pathname === '/api/lyrics') return json(res, await apiLyrics(u.searchParams.get('t') || '', u.searchParams.get('a') || ''));
     if (u.pathname === '/api/home') return json(res, await apiHome());
     if (u.pathname === '/api/playlist') return json(res, await apiPlaylist(u.searchParams.get('id') || ''));
-    if (u.pathname === '/api/artist') return json(res, await apiArtistSongs(u.searchParams.get('id') || '', u.searchParams.get('page') || 1));
+    if (u.pathname === '/api/artist') return json(res, await apiArtistDetail(
+      u.searchParams.get('q') || '', u.searchParams.get('name') || ''));
     if (u.pathname === '/api/mix') return json(res, await apiMix(
       decodeURIComponent(u.searchParams.get('q') || '').split('|').filter(Boolean),
       (u.searchParams.get('by') || '').toLowerCase() || null));

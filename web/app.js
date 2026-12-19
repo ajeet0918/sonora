@@ -2,23 +2,50 @@
 'use strict';
 
 const $ = s => document.querySelector(s);
-// works both from the Sonora server and opened directly as a file:// page
-const BASE = location.host.endsWith(':8569') ? '' : 'http://localhost:8569';
+// Served over http the API is same-origin, whatever port it runs on: pinning a
+// port makes a second instance silently read another server's data. Only a
+// file:// page has to reach for the local server.
+const BASE = location.protocol === 'file:' ? 'http://localhost:8569' : '';
 const api = p => fetch(BASE + p).then(r => r.json());
+
+const {
+  dedupeSongs, dedupeSections, progressRatio, isSameRecording,
+  artistKey, artistMatches, isArtistSaved, toggleSavedArtist, formatClock,
+  parseSleepMinutes, fadeWindowMs, sleepFadeVolume,
+  SLEEP_PRESETS, formatDuration, sleepCountdown, stopsAfterCurrent,
+  SEED_SHELVES, shelfKey, POD_SEED_SEARCHES, dedupeShows, pickSeededShows, mapPodcastShows, parsePodcastFeed, podcastEpisodeSong,
+} = window.SonoraCore;
+
+// A truncated or hand-corrupted value (quota eviction mid-write on Android)
+// must degrade to defaults: one bad read otherwise throws at module top level
+// and the whole app comes up blank with no way to recover in-app.
+function readJSON(key, fallback) {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return fallback;
+    const value = JSON.parse(raw);
+    const shaped = Array.isArray(fallback) ? Array.isArray(value) : value && typeof value === 'object';
+    return shaped ? value : fallback;
+  } catch { return fallback; }
+}
 
 const state = {
   queue: [], index: -1, view: 'home', playing: false,
   shuffle: false, repeat: 'off', lastVolume: 0.9,
-  liked: JSON.parse(localStorage.getItem('sonora.liked') || '[]'),
-  playlists: JSON.parse(localStorage.getItem('sonora.playlists') || '[]'),
-  history: JSON.parse(localStorage.getItem('sonora.recent') || '[]'),
+  liked: dedupeSongs(readJSON('sonora.liked', [])),
+  playlists: readJSON('sonora.playlists', [])
+    .map(p => ({ ...p, songs: dedupeSongs(p.songs || []) })),
+  history: dedupeSongs(readJSON('sonora.recent', [])),
+  savedArtists: readJSON('sonora.savedArtists', []),
+  shows: readJSON('sonora.shows', []).filter(x => x && x.feed && x.kind !== 'audiobook'),
+  lastShow: null,
 };
 
 const audio = $('#audio');
 
 const prefs = Object.assign(
-  { autoScroll: true, xfade: 0, sleepEnd: 0 },
-  JSON.parse(localStorage.getItem('sonora.prefs') || '{}'));
+  { autoScroll: true, xfade: 0, sleepMode: 'off', sleepEnd: 0, sleepMs: 0 },
+  readJSON('sonora.prefs', {}));
 function savePrefs() { try { localStorage.setItem('sonora.prefs', JSON.stringify(prefs)); } catch {} }
 
 /* ---------- helpers ---------- */
@@ -30,7 +57,7 @@ function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
 function rawAttr(o) { return encodeURIComponent(JSON.stringify(o)).replace(/'/g, '%27'); }
-function readCache(k, maxAge) { try { const v = JSON.parse(localStorage.getItem(k)); if (v && Date.now() - v.ts < maxAge) return v.data; } catch {} return null; }
+function readCache(k, maxAge) { const v = readJSON(k, null); return v && Date.now() - v.ts < maxAge ? v.data : null; }
 function writeCache(k, data) { try { localStorage.setItem(k, JSON.stringify({ ts: Date.now(), data })); } catch {} }
 function nativeMedia(o) { try { window.Sonora && Sonora.post(JSON.stringify(o)); } catch {} }
 let toastTimer;
@@ -42,9 +69,15 @@ function toast(msg) {
   toastTimer = setTimeout(() => t.classList.remove('show'), 2200);
 }
 function saveStorage() {
-  localStorage.setItem('sonora.liked', JSON.stringify(state.liked));
-  localStorage.setItem('sonora.playlists', JSON.stringify(state.playlists));
-  localStorage.setItem('sonora.recent', JSON.stringify(state.history.slice(0, 40)));
+  // A quota write failure loses persistence for this change only; the session
+  // keeps working from in-memory state, so it must not throw past this point.
+  try {
+    localStorage.setItem('sonora.liked', JSON.stringify(state.liked));
+    localStorage.setItem('sonora.playlists', JSON.stringify(state.playlists));
+    localStorage.setItem('sonora.recent', JSON.stringify(state.history.slice(0, 40)));
+    localStorage.setItem('sonora.savedArtists', JSON.stringify(state.savedArtists));
+    localStorage.setItem('sonora.shows', JSON.stringify(state.shows));
+  } catch (e) { console.warn('Sonora: could not persist library', e); }
   renderPlaylists();
 }
 
@@ -74,7 +107,7 @@ function tintFromArt(url) {
 
 /* ---------- track rendering ---------- */
 function cardHTML(s, shelf) {
-  return `<div class="card" data-id="${s.id}" ${shelf ? `data-shelf="${shelf}"` : ''} data-raw='${rawAttr(s)}'>
+  return `<div class="card" role="button" tabindex="0" data-id="${esc(s.id)}" ${shelf ? `data-shelf="${shelf}"` : ''} data-raw='${rawAttr(s)}' aria-label="${esc(s.title)} by ${esc(s.artist)}">
     <img loading="lazy" src="${esc(s.art)}" alt="">
     <div class="t">${esc(s.title)}</div>
     <div class="a">${esc(s.artist)}</div>
@@ -83,7 +116,7 @@ function cardHTML(s, shelf) {
 }
 function trackHTML(s, context) {
   const isCur = state.queue[state.index] && state.queue[state.index].id === s.id;
-  return `<div class="track${isCur ? ' playing' : ''}" data-id="${s.id}" data-raw='${rawAttr(s)}' data-ctx="${context}">
+  return `<div class="track${isCur ? ' playing' : ''}" data-id="${esc(s.id)}" data-raw='${rawAttr(s)}' data-ctx="${context}">
     <img loading="lazy" src="${esc(s.art)}" alt="">
     <div style="min-width:0">
       <div class="tt">${isCur ? '<span class="eq"><i></i><i></i><i></i></span>' : ''}${esc(s.title)}</div>
@@ -99,11 +132,19 @@ function trackHTML(s, context) {
   </div>`;
 }
 function bindTrackClicks(root) {
+  root.querySelectorAll('.card[tabindex]').forEach(el => el.addEventListener('keydown', e => {
+    if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); el.click(); }
+  }));
   root.querySelectorAll('.card, .track').forEach(el => {
     el.addEventListener('click', e => {
       const song = JSON.parse(decodeURIComponent(el.dataset.raw));
       if (e.target.closest('.act-like')) return like(song);
       if (e.target.closest('.act-add')) return openAddMenu(e.target.closest('.act-add'), song);
+      // The play badge means "start here", the card itself means "open the list".
+      if (e.target.closest('.fab') && el.dataset.shelf) {
+        const list = (SHELF_DB[el.dataset.shelf] || {}).songs || [song];
+        return playGroup(list, Math.max(0, list.findIndex(x => x.id === song.id)));
+      }
       if (el.dataset.shelf) return showShelfBox(el.dataset.shelf, song.id);
       const group = [...el.parentElement.querySelectorAll('.card[data-id], .track[data-id]')].map(x => JSON.parse(decodeURIComponent(x.dataset.raw)));
       playGroup(group, group.findIndex(s => s.id === song.id));
@@ -113,11 +154,19 @@ function bindTrackClicks(root) {
 
 /* ---------- playback ---------- */
 function playGroup(songs, i) {
-  state.queue = songs.slice();
-  state.index = i;
+  const list = dedupeSongs(songs || []);
+  if (!list.length) return;
+  const wanted = (songs || [])[i];
+  let index = wanted ? list.findIndex(s => s.id === wanted.id) : 0;
+  if (index < 0) index = Math.min(Math.max(0, i || 0), list.length - 1);
+  state.queue = list;
+  state.index = index;
   loadCurrent();
 }
 function streamURL(s) {
+  // A podcast enclosure is already a seekable audio file; only Saavn ids need
+  // the local relay that decrypts and re-proxies them.
+  if (s.ext) return s.ext;
   return `${BASE}/api/stream/${s.id}?e=${encodeURIComponent(s.enc || '')}`
     + `&t=${encodeURIComponent(s.title)}&a=${encodeURIComponent(s.artist)}`;
 }
@@ -137,10 +186,10 @@ function loadCurrent() {
   tintFromArt(s.art);
   if ($('#fs-lyrics').classList.contains('open')) { lyLines = null; lyActive = -1; ensureLyricsFor(s); }
   else closeLyrics();
-  $('#btn-like').classList.toggle('liked', state.liked.some(x => x.id === s.id));
-  $('#fs-like-btn').classList.toggle('liked', state.liked.some(x => x.id === s.id));
-  if (!state.history[0] || state.history[0].id !== s.id) {
-    state.history = [s, ...state.history.filter(x => x.id !== s.id)].slice(0, 40);
+  $('#btn-like').classList.toggle('liked', state.liked.some(x => isSameRecording(x, s)));
+  $('#fs-like-btn').classList.toggle('liked', state.liked.some(x => isSameRecording(x, s)));
+  if (!state.history[0] || !isSameRecording(state.history[0], s)) {
+    state.history = dedupeSongs([s, ...state.history.filter(x => !isSameRecording(x, s))]).slice(0, 40);
     saveStorage();
   }
   renderQueue();
@@ -183,7 +232,12 @@ function prev() {
 
 audio.addEventListener('play', () => { state.playing = true; syncPlayIcons(); nativeMedia({ ev: 'state', playing: true }); });
 audio.addEventListener('pause', () => { state.playing = false; syncPlayIcons(); nativeMedia({ ev: 'state', playing: false }); });
-audio.addEventListener('ended', () => next(false));
+audio.addEventListener('ended', () => {
+  const st = sleepState();
+  if (!stopsAfterCurrent(st, state.index >= state.queue.length - 1)) return next(false);
+  stopPlaybackForSleep();
+  toast(st.mode === 'song' ? 'Sleep timer — song finished, goodnight 🌙' : 'Sleep timer — queue finished, goodnight 🌙');
+});
 let xfadeFired = false, fadeTimer = null;
 function fadeVolume(to, secs) {
   clearInterval(fadeTimer);
@@ -239,28 +293,46 @@ $('#fs-play').addEventListener('click', () => $('#btn-play').click());
 $('#fs-prev').addEventListener('click', () => $('#btn-prev').click());
 $('#fs-next').addEventListener('click', () => $('#btn-next').click());
 $('#fs-shuffle').addEventListener('click', () => $('#btn-shuffle').click());
+$('#fs-repeat').addEventListener('click', () => $('#btn-repeat').click());
+$('#fs-queue').addEventListener('click', () => { $('#fullscreen').classList.remove('open'); $('#queue-panel').classList.toggle('open'); });
 $('#fs-like-btn').addEventListener('click', () => $('#btn-like').click());
 
-/* progress scrubbing */
+/* progress scrubbing — pointer events so touch drags work on Android */
 function scrubSetup(el) {
+  let scrubbing = false;
   const seek = e => {
-    const r = el.getBoundingClientRect();
-    if (audio.duration) audio.currentTime = Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)) * audio.duration;
+    if (!audio.duration || !isFinite(audio.duration)) return;
+    audio.currentTime = progressRatio(el.getBoundingClientRect(), e.clientX) * audio.duration;
   };
-  el.addEventListener('click', seek);
-  el.addEventListener('mousemove', e => { if (e.buttons === 1) seek(e); });
+  el.addEventListener('pointerdown', e => {
+    scrubbing = true;
+    try { el.setPointerCapture(e.pointerId); } catch {}
+    seek(e);
+    e.preventDefault();
+  });
+  el.addEventListener('pointermove', e => { if (scrubbing) seek(e); });
+  el.addEventListener('pointerup', e => {
+    scrubbing = false;
+    try { el.releasePointerCapture(e.pointerId); } catch {}
+  });
+  el.addEventListener('pointercancel', () => { scrubbing = false; });
 }
 scrubSetup($('#progress'));
 scrubSetup($('#progress-fs'));
 
 /* ---------- likes & playlists ---------- */
 function like(song) {
-  const i = state.liked.findIndex(x => x.id === song.id);
+  const i = state.liked.findIndex(x => isSameRecording(x, song));
   if (i >= 0) { state.liked.splice(i, 1); toast('Removed from Liked'); }
-  else { state.liked.unshift(song); toast('Added to Liked Songs'); }
+  else {
+    state.liked = dedupeSongs([song, ...state.liked.filter(x => !isSameRecording(x, song))]);
+    toast('Added to Liked Songs');
+  }
   saveStorage();
-  $('#btn-like').classList.toggle('liked', state.liked.some(x => x.id === (state.queue[state.index] || {}).id));
-  $('#fs-like-btn').classList.toggle('liked', state.liked.some(x => x.id === (state.queue[state.index] || {}).id));
+  const cur = state.queue[state.index];
+  const likedNow = !!(cur && state.liked.some(x => isSameRecording(x, cur)));
+  $('#btn-like').classList.toggle('liked', likedNow);
+  $('#fs-like-btn').classList.toggle('liked', likedNow);
 }
 $('#btn-like').addEventListener('click', () => state.queue[state.index] && like(state.queue[state.index]));
 
@@ -287,7 +359,7 @@ function openAddMenu(btn, song) {
     } else if (key === 'liked') like(song);
     else {
       const pl = state.playlists.find(p => p.id === key);
-      if (pl && !pl.songs.some(x => x.id === song.id)) { pl.songs.push(song); saveStorage(); toast(`Added to ${pl.name}`); }
+      if (pl && !pl.songs.some(x => isSameRecording(x, song))) { pl.songs.push(song); saveStorage(); toast(`Added to ${pl.name}`); }
     }
     closeMenus();
   });
@@ -319,12 +391,15 @@ function renderPlaylists() {
 /* ---------- views ---------- */
 const view = $('#view');
 const navStack = [];
-let curView = null, curArg = null;
+let curView = null, curArg = null, viewToken = 0;
 function setView(name, arg, fromBack) {
   if (!fromBack && curView !== null && !(curView === name && curArg === arg)) navStack.push([curView, curArg]);
-  curView = name; curArg = arg;
+  curView = name; curArg = arg; viewToken++;
   state.view = name;
-  document.querySelectorAll('.nav-item').forEach(b => b.classList.toggle('active', b.dataset.view === (name === 'playlist' || name === 'artist' || name === 'settings' ? 'library' : name === 'chart' || name === 'shelf' ? 'home' : name)));
+  const tab = name === 'playlist' || name === 'artist' || name === 'settings' ? 'library'
+    : name === 'chart' || name === 'shelf' ? 'home'
+    : name === 'podcast' ? 'podcasts' : name;
+  document.querySelectorAll('.nav-item').forEach(b => b.classList.toggle('active', b.dataset.view === tab));
   $('#top-search-pill').classList.toggle('hidden', name !== 'search');
   $('#back-btn').classList.toggle('hidden', name === 'home');
   if (name === 'search') setTimeout(() => $('#search-input').focus(), 60);
@@ -334,6 +409,7 @@ const RENDERERS = {
   playlist: arg => showPlaylist(arg), artist: arg => showArtist(arg),
   chart: arg => showChart(arg),
   shelf: arg => showShelfBox(arg[0], arg[1]),
+  podcasts: () => showPodcasts(), podcast: () => state.lastShow && showPodcast(state.lastShow),
   settings: () => showSettings(),
 };
 $('#btn-settings').addEventListener('click', () => { setView('settings'); showSettings(); });
@@ -360,14 +436,16 @@ document.querySelectorAll('.nav-item').forEach(b => b.addEventListener('click', 
 
 const SINGERS = ['Arijit Singh', 'The Weeknd', 'Taylor Swift', 'AP Dhillon', 'Shreya Ghoshal', 'Drake', 'A.R. Rahman', 'Dua Lipa', 'Kendrick Lamar', 'Seedhe Maut'];
 async function artistsShelfHTML() {
-  let ok = readCache('sonora-artists', 24 * 3600e3);
-  if (!ok) {
+  let ok = readCache('sonora-artists-v2', 24 * 3600e3);
+  if (!ok || !ok.length) {
     const groups = await Promise.all(SINGERS.map(async n => {
-      try { return { name: n, songs: (await api('/api/search?q=' + encodeURIComponent(n))).songs.slice(0, 18) }; }
-      catch { return null; }
+      try {
+        const songs = dedupeSongs((await api('/api/search?q=' + encodeURIComponent(n))).songs).slice(0, 18);
+        return { name: n, image: songs[0] ? songs[0].art : '', songs };
+      } catch { return null; }
     }));
     ok = groups.filter(g => g && g.songs.length);
-    writeCache('sonora-artists', ok);
+    if (ok.length) writeCache('sonora-artists-v2', ok);
   }
   state.artists = ok;
   return `<div class="row"><h2>Artists you might like</h2><div class="cards scroller artists">${ok.map((g, i) => `
@@ -376,54 +454,87 @@ async function artistsShelfHTML() {
       <div class="an">${esc(g.name)}</div><div class="aa">Artist</div>
     </div>`).join('')}</div></div>`;
 }
-async function showArtist(i) {
-  const g = (state.artists || [])[i];
-  if (!g) return;
-  setView('artist', i);
+async function showArtist(arg) {
+  const artist = typeof arg === 'number' ? (state.artists || [])[arg] : arg;
+  if (!artist) return;
+  const name = artist.name || '';
+  setView('artist', arg);
+  const token = viewToken;
+  const art = artist.image || (artist.songs && artist.songs[0] ? artist.songs[0].art : '') || '';
   const hero = n => `
     <div class="pl-hero artist-hero">
-      <img src="${esc(g.songs[0].art)}" alt="" class="round">
-      <div><div class="count">ARTIST</div><h1>${esc(g.name)}</h1><div class="a">${n} tracks · full library</div></div>
+      ${art ? `<img src="${esc(art)}" alt="" class="round">`
+        : `<span class="pl-swatch big" style="display:grid;place-items:center;font-size:60px;background:var(--grad);border-radius:50%">♫</span>`}
+      <div><div class="count">ARTIST</div><h1>${esc(name)}</h1><div class="a">${n} tracks · full library</div></div>
     </div>`;
-  view.innerHTML = hero(g.songs.length) + '<div class="empty">Gathering every track…</div>';
-  let songs = (readCache('sonora-artist-' + g.name, 24 * 3600e3) || {}).songs;
-  if (!songs) {
-    const qs = [g.name, g.name + ' songs', g.name + ' hits', g.name + ' 2026', g.name + ' latest', g.name + ' romantic', g.name + ' live']
-      .map(s => encodeURIComponent(s)).join('%7C');
+  view.innerHTML = hero((artist.songs || []).length) + '<div class="empty">Gathering every track…</div>';
+  const cacheKey = 'sonora-artist-v2-' + artistKey(artist);
+  let songs = (readCache(cacheKey, 24 * 3600e3) || {}).songs;
+  if (!songs || !songs.length) {
     try {
-      const r = await api(`/api/mix?q=${qs}&by=${encodeURIComponent(g.name.toLowerCase())}`);
-      songs = r.songs.slice(0, 300);
+      const r = await api(`/api/artist?q=${encodeURIComponent(name)}&name=${encodeURIComponent(name)}`);
+      songs = dedupeSongs(r.songs || []);
     } catch { songs = []; }
-    if (!songs.length) songs = g.songs;
-    writeCache('sonora-artist-' + g.name, { songs });
+    if (!songs.length) songs = dedupeSongs((artist.songs || []).filter(s => artistMatches(s.artist, name)));
+    if (songs.length) writeCache(cacheKey, { songs });
   }
+  songs = dedupeSongs(songs);
+  if (token !== viewToken) return;
+  const saved = isArtistSaved(state.savedArtists, artist);
   view.innerHTML = hero(songs.length) + `
     <div class="pl-actions">
       <button class="grad-btn" id="ar-play">▶ Play</button>
       <button class="ghost-btn" id="ar-shuf">⤮ Shuffle</button>
+      <button class="ghost-btn" id="ar-lib">${saved ? 'Remove from Library' : 'Add to Library'}</button>
     </div>
-    <div class="tracks">${songs.map(s => trackHTML(s, 'artist')).join('')}</div>`;
+    ${songs.length
+      ? `<div class="tracks">${songs.map(s => trackHTML(s, 'artist')).join('')}</div>`
+      : `<div class="empty"><span class="big-emoji">🎧</span>No tracks found for this artist.</div>`}`;
   bindTrackClicks(view);
   $('#ar-play').addEventListener('click', () => playGroup(songs, 0));
   $('#ar-shuf').addEventListener('click', () => playGroup(songs, Math.floor(Math.random() * songs.length)));
+  $('#ar-lib').addEventListener('click', () => {
+    state.savedArtists = toggleSavedArtist(state.savedArtists, { id: artist.id || '', name, image: art });
+    saveStorage();
+    const nowSaved = isArtistSaved(state.savedArtists, artist);
+    $('#ar-lib').textContent = nowSaved ? 'Remove from Library' : 'Add to Library';
+    toast(nowSaved ? `${name} added to your library` : `${name} removed from your library`);
+  });
+}
+
+/* One request per card: the server merges and dedupes the query set. Paging one
+   query is useless on this provider, and eight parallel searches on a phone
+   cold-start are slower than one mix call that both backends already serve. */
+async function deepList(queries, cap = 250) {
+  const q = (queries || []).slice(0, 8).join('|');
+  if (!q) return [];
+  try {
+    const r = await api(`/api/mix?q=${encodeURIComponent(q)}`);
+    return dedupeSongs(r.songs || []).slice(0, cap);
+  } catch { return []; }
 }
 
 async function showHome() {
+  const token = viewToken;
   view.innerHTML = heroHTML() + '<div class="empty">Loading your mix…</div>';
-  let sections = readCache('sonora-home', 3 * 3600e3);
-  if (!sections) {
+  let sections = readCache('sonora-home-v5', 3 * 3600e3);
+  if (!sections || !sections.length) {
     try { ({ sections } = await api('/api/home')); } catch {}
-    if (!sections || !sections.length) {
-      // seed the home page from chart + vibe searches when the chart call fails;
-      // one dead search must not take the whole home down
-      const seeds = [...CHARTS.map(c => [c[1][0], c[0]]), ['lofi chill', 'Chill Lofi'], ['party mix', 'Party Mix'], ['workout mix', 'Workout Mix']];
-      sections = (await Promise.all(seeds.map(async ([q, title]) => {
-        try { return { title, songs: (await api('/api/search?q=' + encodeURIComponent(q))).songs.slice(0, 12) }; }
-        catch { return { title, songs: [] }; }
-      }))).filter(s => s.songs.length);
+    sections = (sections || []).map(s => ({
+      ...s,
+      queries: s.queries && s.queries.length ? s.queries : [s.title, `${s.title} songs`],
+    }));
+    if (!sections.length) {
+      // The personalised homepage call is dead on the open API, so the shelves
+      // come from curated query sets; the first page only previews the card.
+      sections = (await Promise.all(SEED_SHELVES.map(async shelf => ({
+        title: shelf.title,
+        queries: shelf.queries,
+        songs: await deepList(shelf.queries.slice(0, 2), 30),
+      })))).filter(s => s.songs.length >= 6);
     }
-    if (!sections) sections = [];
-    writeCache('sonora-home', sections);
+    sections = dedupeSections(sections);
+    if (sections.length) writeCache('sonora-home-v5', sections);
   }
   const rows = [];
   const picks = [];
@@ -432,7 +543,8 @@ async function showHome() {
   if (picks.length) rows.push(tilesHTML(picks));
   let artists = '';
   try { artists = await artistsShelfHTML(); } catch {}
-  for (const s of sections) if (s.songs.length) rows.push(shelfHTML(s.title, s.songs));
+  for (const s of sections) if (s.songs.length) rows.push(shelfHTML(s.title, s.songs, s.queries));
+  if (token !== viewToken) return;
   view.innerHTML = heroHTML() + rows.slice(0, 1).join('') + chartsHTML() + artists + rows.slice(1).join('');
   bindTrackClicks(view);
   bindTiles(view);
@@ -462,10 +574,9 @@ function tilesHTML(picks) {
     </div>`).join('')}</div>`;
 }
 const SHELF_DB = {};
-let shelfSeq = 0;
-function shelfHTML(title, songs) {
-  const key = 'sh' + (++shelfSeq);
-  SHELF_DB[key] = { title, songs };
+function shelfHTML(title, songs, queries) {
+  const key = shelfKey(title);
+  SHELF_DB[key] = { title, songs, queries: queries && queries.length ? queries : [title] };
   const id = 'shelf' + Math.random().toString(36).slice(2, 8);
   return `<div class="row"><div class="row-head"><h2>${esc(title)}</h2>
     <button class="show-all" data-target="${id}">Show all</button></div>
@@ -475,31 +586,52 @@ function showShelfBox(key, songId) {
   const sh = SHELF_DB[key];
   if (!sh) { setView('home'); return showHome(); }
   setView('shelf', [key, songId]);
-  const i = Math.max(0, sh.songs.findIndex(s => s.id === songId));
-  const s = sh.songs[i];
+  const token = viewToken;
+  const picked = Math.max(0, sh.songs.findIndex(s => s.id === songId));
+  const paint = () => {
+    $('#sb-list').innerHTML = sh.songs.map(x => trackHTML(x, key)).join('');
+    $('#sb-meta').textContent = `${sh.songs.length} songs · ${sh.expanded ? 'full list' : 'loading more…'}`;
+    bindTrackClicks($('#sb-list'));
+  };
   view.innerHTML = `
     <div class="pl-hero">
-      <img src="${esc(s.art)}" alt="">
-      <div><div class="count">${esc(sh.title)}</div><h1>${esc(s.title)}</h1>
-      <div class="a">${esc(s.artist)} · ${sh.songs.length} songs in this mix</div></div>
+      <img src="${esc(sh.songs[picked]?.art || '')}" alt="">
+      <div><div class="count">MIX</div><h1>${esc(sh.title)}</h1>
+      <div class="a" id="sb-meta">${sh.songs.length} songs</div></div>
     </div>
     <div class="pl-actions">
       <button class="grad-btn" id="sb-play">▶ Play</button>
       <button class="ghost-btn" id="sb-shuf">Shuffle</button>
+      <button class="ghost-btn" id="sb-save">＋ Save to Library</button>
     </div>
-    <div class="tracks">${sh.songs.map(x => trackHTML(x, key)).join('')}</div>`;
-  bindTrackClicks(view);
-  $('#sb-play').addEventListener('click', () => playGroup(sh.songs, i));
+    <div class="tracks" id="sb-list"></div>`;
+  paint();
+  $('#sb-play').addEventListener('click', () => playGroup(sh.songs, picked));
   $('#sb-shuf').addEventListener('click', () => {
     const a = sh.songs.slice();
     for (let k = a.length - 1; k > 0; k--) { const j = Math.random() * (k + 1) | 0;[a[k], a[j]] = [a[j], a[k]]; }
     playGroup(a, 0);
   });
+  $('#sb-save').addEventListener('click', e => {
+    const hit = state.playlists.find(p => p.name === sh.title);
+    if (hit) hit.songs = sh.songs.slice();
+    else state.playlists.push({ id: 'pl' + Date.now(), name: sh.title, songs: sh.songs.slice() });
+    saveStorage();
+    e.currentTarget.textContent = '✓ Saved to Library';
+    toast(`${sh.title} saved with ${sh.songs.length} songs`);
+  });
+  if (sh.expanded) return;
+  deepList(sh.queries, 250).then(songs => {
+    if (token !== viewToken || songs.length <= sh.songs.length) return;
+    sh.songs = songs;
+    sh.expanded = true;
+    paint();
+  });
 }
 function bindTiles(root) {
   root.querySelectorAll('.tile').forEach(el => el.addEventListener('click', e => {
     const p = JSON.parse(decodeURIComponent(el.dataset.raw));
-    if (p.liked) return playGroup(state.liked, 0);
+    if (p.liked) return showPlaylist('liked');
     const grp = [p.song, ...state.history.filter(s => s.id !== p.song.id)];
     playGroup(grp, 0);
   }));
@@ -543,15 +675,18 @@ function chartHero(title, g) {
 async function showChart(i) {
   const [title, qs, g] = CHARTS[i];
   setView('chart', i);
+  const token = viewToken;
   view.innerHTML = chartHero(title, g) + '<div class="empty">Loading chart…</div>';
-  let songs = (readCache('sonora-chart-' + i, 3 * 3600e3) || {}).songs;
-  if (!songs) {
+  let songs = (readCache('sonora-chart-v3-' + i, 3 * 3600e3) || {}).songs;
+  if (!songs || !songs.length) {
     try {
       const r = await api('/api/mix?q=' + encodeURIComponent(qs.join('|')));
-      songs = r.songs.slice(0, 150);
-      writeCache('sonora-chart-' + i, { songs });
+      songs = dedupeSongs(r.songs).slice(0, 150);
+      if (songs.length) writeCache('sonora-chart-v3-' + i, { songs });
     } catch { songs = []; }
   }
+  songs = dedupeSongs(songs);
+  if (token !== viewToken) return;
   view.innerHTML = chartHero(title, g) + `
     <div class="pl-actions">
       <button class="grad-btn" id="ch-play">▶ Play</button>
@@ -633,13 +768,49 @@ async function runSearch(q) {
   const host = view.querySelector('#results');
   if (!host) return;
   host.innerHTML = '<div class="empty">Searching…</div>';
-  let r;
-  try { r = await api('/api/search?q=' + encodeURIComponent(q)); }
-  catch { host.innerHTML = '<div class="empty"><span class="big-emoji">📡</span>Search failed — check your connection.</div>'; return; }
-  if (!r.songs?.length) return (host.innerHTML = `<div class="empty"><span class="big-emoji">🔍</span>No results for “${esc(q)}”</div>`);
-  host.innerHTML = `<div class="section-head"><h2>Songs</h2><span class="count">${r.songs.length} of ${r.total}</span></div>
-    <div class="tracks">${r.songs.map(s => trackHTML(s, 'search')).join('')}</div>`;
+  let songs = [], total = 0, artists = [];
+  try {
+    const [r, a] = await Promise.all([
+      api('/api/search?q=' + encodeURIComponent(q)).catch(() => ({ songs: [], total: 0 })),
+      api('/api/artists?q=' + encodeURIComponent(q)).catch(() => ({ artists: [] })),
+    ]);
+    songs = dedupeSongs(r.songs || []);
+    total = r.total || songs.length;
+    artists = (a.artists || []).slice(0, 4);
+  } catch {
+    host.innerHTML = '<div class="empty"><span class="big-emoji">📡</span>Search failed — check your connection.</div>';
+    return;
+  }
+  if (!songs.length && !artists.length)
+    return (host.innerHTML = `<div class="empty"><span class="big-emoji">🔍</span>No results for “${esc(q)}”</div>`);
+  const artistBlock = artists.length ? `
+    <div class="section-head"><h2>Artists</h2><span class="count">${artists.length}</span></div>
+    <div class="artist-hits">${artists.map(a => `
+      <div class="artist-hit" data-artist='${rawAttr(a)}'>
+        ${a.image ? `<img class="ah-art" src="${esc(a.image)}" alt="">` : `<span class="ah-art ah-fallback">♫</span>`}
+        <div class="ah-meta"><div class="ah-type">Artist</div><div class="ah-name">${esc(a.name)}</div></div>
+        <button class="ghost-btn ah-save">${isArtistSaved(state.savedArtists, a) ? 'Saved' : 'Add'}</button>
+      </div>`).join('')}</div>` : '';
+  const songBlock = songs.length ? `
+    <div class="section-head"><h2>Songs</h2><span class="count">${songs.length} of ${total}</span></div>
+    <div class="tracks">${songs.map(s => trackHTML(s, 'search')).join('')}</div>` : '';
+  host.innerHTML = artistBlock + songBlock;
   bindTrackClicks(host);
+  host.querySelectorAll('.artist-hit').forEach(el => {
+    const artist = JSON.parse(decodeURIComponent(el.dataset.artist));
+    el.addEventListener('click', e => {
+      const saveBtn = e.target.closest('.ah-save');
+      if (saveBtn) {
+        state.savedArtists = toggleSavedArtist(state.savedArtists, artist);
+        saveStorage();
+        const saved = isArtistSaved(state.savedArtists, artist);
+        saveBtn.textContent = saved ? 'Saved' : 'Add';
+        toast(saved ? `${artist.name} added to your library` : `${artist.name} removed from your library`);
+        return;
+      }
+      showArtist(artist);
+    });
+  });
 }
 
 let libMode = localStorage.getItem('sonora.libMode') || 'list', libFilter = 'all';
@@ -647,24 +818,27 @@ function showLibrary() {
   const items = [
     { kind: 'Playlist', id: 'liked', name: 'Liked Songs', meta: `Playlist · ${state.liked.length} songs`, art: state.liked[0]?.art || '' },
     ...state.playlists.map(p => ({ kind: 'Playlist', id: p.id, name: p.name, meta: `Playlist · ${p.songs.length} songs`, art: p.songs[0]?.art || '' })),
+    ...state.shows.map(x => ({ kind: 'Podcast', id: 'show:' + x.id, name: x.name, meta: `Podcast · ${x.episodes || '?'} episodes`, art: x.art, show: x })),
+    ...state.savedArtists.map(a => ({ kind: 'Artist', id: 'artist:' + artistKey(a), name: a.name, meta: 'Artist · saved to library', art: a.image || '', artist: a })),
     ...state.history.slice(0, 20).map(s => ({ kind: 'Song', id: 'song:' + s.id, name: s.title, meta: `Song · ${s.artist}`, art: s.art, song: s })),
   ];
   const shown = libFilter === 'all' ? items : items.filter(i => i.kind === libFilter);
+  const fallback = i => i.kind === 'Podcast' ? '🎙️' : i.kind === 'Artist' ? '♫' : '♥';
   const body = libMode === 'list'
     ? `<div class="lib-list">${shown.map(i => `
-        <div class="lib-row" data-id="${esc(i.id)}" ${i.song ? `data-raw='${encodeURIComponent(JSON.stringify(i.song))}'` : ''}>
-          ${i.art ? `<img src="${esc(i.art)}" alt="">` : `<span class="pl-swatch" style="width:56px;height:56px;border-radius:8px;background:var(--grad);display:grid;place-items:center;font-size:22px">♥</span>`}
+        <div class="lib-row" data-id="${esc(i.id)}" ${i.song ? `data-raw='${rawAttr(i.song)}'` : ''} ${i.artist ? `data-artist='${rawAttr(i.artist)}'` : ''} ${i.show ? `data-show='${rawAttr(i.show)}'` : ''}>
+          ${i.art ? `<img src="${esc(i.art)}" alt="">` : `<span class="pl-swatch" style="width:56px;height:56px;border-radius:8px;background:var(--grad);display:grid;place-items:center;font-size:22px">${fallback(i)}</span>`}
           <div style="min-width:0"><div class="tt">${esc(i.name)}</div><div class="ta">${esc(i.meta)}</div></div>
           <span class="dur">${i.kind}</span>
         </div>`).join('') || '<div class="empty"><span class="big-emoji">🎧</span>Nothing here yet.</div>'}</div>`
     : `<div class="cards">${shown.map(i => `
-        <div class="card" data-id="${esc(i.id)}" ${i.song ? `data-raw='${encodeURIComponent(JSON.stringify(i.song))}'` : ''}>
+        <div class="card" data-id="${esc(i.id)}" ${i.song ? `data-raw='${rawAttr(i.song)}'` : ''} ${i.artist ? `data-artist='${rawAttr(i.artist)}'` : ''} ${i.show ? `data-show='${rawAttr(i.show)}'` : ''}>
           ${i.art ? `<img loading="lazy" src="${esc(i.art)}" alt="">` : `<img src="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><defs><linearGradient id='g'><stop stop-color='%238b5cf6'/><stop offset='1' stop-color='%23ff4d8d'/></linearGradient></defs><rect width='100' height='100' rx='12' fill='url(%23g)'/><path d='M50 78s-27-17-35-34C9 32 18 18 32 18c7 0 13 4 18 11 5-7 11-11 18-11 14 0 23 14 17 26C77 61 50 78 50 78z' fill='white'/></svg>" alt="">`}
           <div class="t">${esc(i.name)}</div><div class="a">${esc(i.meta)}</div>
         </div>`).join('')}</div>`;
   view.innerHTML = `
     <div class="lib-bar">
-      ${['all', 'Playlist', 'Song'].map(f => `<button class="lib-chip${libFilter === f ? ' on' : ''}" data-f="${f}">${f === 'all' ? 'All' : f + 's'}</button>`).join('')}
+      ${['all', 'Playlist', 'Artist', 'Podcast', 'Song'].map(f => `<button class="lib-chip${libFilter === f ? ' on' : ''}" data-f="${f}">${f === 'all' ? 'All' : f + 's'}</button>`).join('')}
       <button class="icon-btn sm lib-mode" id="lib-mode" title="Switch to ${libMode === 'list' ? 'grid' : 'list'}">
         ${libMode === 'list'
           ? '<svg viewBox="0 0 24 24"><path d="M4 4h7v7H4zm9 0h7v7h-7zM4 13h7v7H4zm9 0h7v7h-7z"/></svg>'
@@ -679,13 +853,139 @@ function showLibrary() {
     showLibrary();
   });
   view.querySelectorAll('.lib-row, .card').forEach(el => el.addEventListener('click', () => {
+    if (el.dataset.show) return showPodcast(JSON.parse(decodeURIComponent(el.dataset.show)));
+    if (el.dataset.artist) return showArtist(JSON.parse(decodeURIComponent(el.dataset.artist)));
     if (el.dataset.raw) {
       const song = JSON.parse(decodeURIComponent(el.dataset.raw));
-      const grp = [song, ...state.history.filter(s => s.id !== song.id)];
+      const grp = dedupeSongs([song, ...state.history]);
       return playGroup(grp, 0);
     }
     showPlaylist(el.dataset.id);
   }));
+}
+
+/* ---------- podcasts: Apple's free directory plus each show's own RSS feed ---------- */
+let podQuery = '';
+const POD_CHIPS = ['TED talks', 'technology', 'comedy', 'true crime', 'hindi stories', 'startup'];
+
+function podCardHTML(x) {
+  const badge = x.episodes ? x.episodes + ' eps' : 'Podcast';
+  return `<div class="card pod-card" data-show='${rawAttr(x)}' role="button" tabindex="0" aria-label="${esc(x.name)}">
+    ${x.art ? `<img loading="lazy" src="${esc(x.art)}" alt="">` : '<div class="pod-fallback">🎙️</div>'}
+    <div class="t">${esc(x.name)}</div>
+    <div class="a">${esc(x.author)}</div>
+    <span class="pod-cnt">${badge}</span>
+  </div>`;
+}
+function bindPodCards(root) {
+  root.querySelectorAll('.pod-card').forEach(el => {
+    const open = () => showPodcast(JSON.parse(decodeURIComponent(el.dataset.show)));
+    el.addEventListener('click', open);
+    el.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); open(); } });
+  });
+}
+
+async function showPodcasts() {
+  setView('podcasts');
+  const token = viewToken;
+  view.innerHTML = `
+    <div class="pod-head">
+      <h1>Podcasts</h1>
+      <div class="pod-search">
+        <svg viewBox="0 0 24 24"><path d="M10 4a6 6 0 1 0 4.47 10.03l4.27 4.27 1.42-1.42-4.27-4.27A6 6 0 0 0 10 4zm0 2a4 4 0 1 1 0 8 4 4 0 0 1 0-8z"/></svg>
+        <input id="pod-q" placeholder="Search any show or topic" autocomplete="off" spellcheck="false" aria-label="Search podcasts" value="${esc(podQuery)}">
+        <button class="grad-btn" id="pod-go">Search</button>
+      </div>
+      <div class="chips">${POD_CHIPS.map(c => `<button class="chip" data-q="${esc(c)}">${esc(c)}</button>`).join('')}</div>
+    </div>
+    ${state.shows.length ? `<div class="row"><h2>Subscribed</h2><div class="cards">${state.shows.map(podCardHTML).join('')}</div></div>` : ''}
+    <div id="pod-results"><div class="empty"><span class="big-emoji">🎙️</span>Loading a few shows worth listening to…</div></div>`;
+  const run = async q => {
+    const term = (q || '').trim();
+    if (term.length < 2) return;
+    podQuery = term;
+    const box = $('#pod-results');
+    box.innerHTML = '<div class="empty">Searching the podcast directory…</div>';
+    let shows = [];
+    try { shows = mapPodcastShows(await api('/api/podcasts?q=' + encodeURIComponent(term))); } catch {}
+    if (token !== viewToken) return;
+    box.innerHTML = shows.length
+      ? `<div class="row"><h2>Results for "${esc(term)}"</h2><div class="cards">${shows.map(podCardHTML).join('')}</div></div>`
+      : '<div class="empty"><span class="big-emoji">🤷</span>No shows matched that — try another word.</div>';
+    bindPodCards(box);
+  };
+  $('#pod-go').addEventListener('click', () => run($('#pod-q').value));
+  $('#pod-q').addEventListener('keydown', e => { if (e.key === 'Enter') run(e.target.value); });
+  view.querySelectorAll('.chip').forEach(b => b.addEventListener('click', () => { $('#pod-q').value = b.dataset.q; run(b.dataset.q); }));
+  bindPodCards(view);
+  if (podQuery) run(podQuery); else seedShows(token);
+}
+
+// Landing on the tab must show cards, not an empty box: a handful of topics are
+// searched once and cached, so the shelf is there on the next visit instantly.
+async function seedShows(token) {
+  const box = $('#pod-results');
+  if (!box) return;
+  let shows = readCache('sonora-pod-seed-v1', 6 * 3600e3);
+  if (!shows) {
+    const lists = await Promise.all(POD_SEED_SEARCHES.map(q =>
+      api('/api/podcasts?q=' + encodeURIComponent(q)).then(mapPodcastShows).catch(() => [])));
+    shows = pickSeededShows(lists, 20);
+    if (shows.length) writeCache('sonora-pod-seed-v1', shows);
+  }
+  if (token !== viewToken) return;
+  box.innerHTML = shows && shows.length
+    ? `<div class="row"><h2>Popular right now</h2><div class="cards">${shows.map(podCardHTML).join('')}</div></div>`
+    : '<div class="empty"><span class="big-emoji">📡</span>Could not reach the podcast directory — search a show by name instead.</div>';
+  bindPodCards(box);
+}
+
+async function showPodcast(x) {
+  state.lastShow = x;
+  setView('podcast', x.id);
+  const token = viewToken;
+  let subbed = state.shows.some(s => s.id === x.id);
+  const subLabel = on => on ? '✓ Subscribed' : '＋ Subscribe';
+  view.innerHTML = `
+    <div class="pl-hero">
+      ${x.art ? `<img src="${esc(x.art)}" alt="">` : '<span class="pl-swatch big pod-fallback">🎙️</span>'}
+      <div><div class="count">PODCAST</div><h1>${esc(x.name)}</h1>
+      <div class="a">${esc(x.author)} · ${x.episodes ? x.episodes + ' episodes' : 'unknown number of episodes'}</div></div>
+    </div>
+    <div class="pl-actions">
+      <button class="grad-btn" id="pd-play" disabled>▶ Play latest</button>
+      <button class="ghost-btn" id="pd-sub">${subLabel(subbed)}</button>
+    </div>
+    <div id="pd-body"><div class="empty">Loading episodes from the show feed…</div></div>`;
+  $('#pd-sub').addEventListener('click', e => {
+    const at = state.shows.findIndex(s => s.id === x.id);
+    if (at >= 0) state.shows.splice(at, 1); else state.shows.unshift(x);
+    subbed = at < 0;
+    saveStorage();
+    e.currentTarget.textContent = subLabel(subbed);
+    toast(subbed ? `${x.name} added to your library` : `${x.name} removed from your library`);
+  });
+  const body = $('#pd-body');
+  const fail = () => {
+    body.innerHTML = `<div class="empty"><span class="big-emoji">📡</span>Episodes did not load — check the connection.
+      ${x.page ? `<a class="ext-link" href="${esc(x.page)}" target="_blank" rel="noopener">Open this show in Apple Podcasts</a>` : ''}</div>`;
+  };
+  let xml = '';
+  try {
+    const r = await fetch(BASE + '/api/podcast?feed=' + encodeURIComponent(x.feed));
+    if (!r.ok) return fail();
+    xml = await r.text();
+  } catch { return fail(); }
+  if (token !== viewToken) return;
+  const parsed = parsePodcastFeed(xml, { limit: 60 });
+  const eps = parsed.episodes.map(ep => podcastEpisodeSong({ ...ep, show: x.name, art: ep.art || x.art }));
+  if (!eps.length) return fail();
+  body.innerHTML = `<div class="row"><h2>Episodes</h2>
+    <div class="tracks">${eps.map(e => trackHTML(e, 'pod:' + x.id)).join('')}</div></div>`;
+  bindTrackClicks(body);
+  const play = $('#pd-play');
+  play.disabled = false;
+  play.addEventListener('click', () => playGroup(eps, 0));
 }
 
 function showPlaylist(id) {
@@ -735,16 +1035,21 @@ $('#btn-play').addEventListener('click', () => {
 $('#btn-next').addEventListener('click', () => next(true));
 $('#btn-prev').addEventListener('click', prev);
 $('#btn-shuffle').addEventListener('click', e => { state.shuffle = !state.shuffle; e.currentTarget.classList.toggle('on', state.shuffle); $('#fs-shuffle').classList.toggle('on', state.shuffle); toast(state.shuffle ? 'Shuffle on' : 'Shuffle off'); });
-$('#btn-repeat').addEventListener('click', e => {
+$('#btn-repeat').addEventListener('click', () => {
   state.repeat = { off: 'all', all: 'one', one: 'off' }[state.repeat];
-  e.currentTarget.classList.toggle('on', state.repeat !== 'off');
+  const on = state.repeat !== 'off';
+  $('#btn-repeat').classList.toggle('on', on);
+  $('#fs-repeat').classList.toggle('on', on);
+  $('#fs-repeat').classList.toggle('one', state.repeat === 'one');
+  $('#btn-repeat').classList.toggle('one', state.repeat === 'one');
   toast({ off: 'Repeat off', all: 'Repeat queue', one: 'Repeat one' }[state.repeat]);
 });
 $('#volume').addEventListener('input', e => { audio.volume = +e.target.value; if (audio.volume > 0) state.lastVolume = audio.volume; });
 $('#btn-mute').addEventListener('click', () => { const v = audio.volume; audio.volume = v > 0 ? 0 : state.lastVolume; $('#volume').value = audio.volume; });
 $('#expand-player').addEventListener('click', () => $('#fullscreen').classList.add('open'));
 $('#player').addEventListener('click', e => {
-  if (innerWidth <= 900 && !e.target.closest('button')) $('#fullscreen').classList.add('open');
+  if (innerWidth <= 900 && !e.target.closest('button') && !e.target.closest('.progress'))
+    $('#fullscreen').classList.add('open');
 });
 $('#fs-close').addEventListener('click', closeFull);
 document.addEventListener('keydown', e => {
@@ -963,8 +1268,7 @@ artWrap.addEventListener('touchend', () => {
 /* ---------- settings ---------- */
 function showSettings() {
   setView('settings');
-  const mins = [0, 15, 30, 45, 60, 90];
-  const sleepOn = prefs.sleepEnd ? Math.max(0, Math.round((prefs.sleepEnd - Date.now()) / 60000)) : 0;
+  const st = sleepState();
   view.innerHTML = `
     <div class="set-wrap">
       <h1 class="set-title">Settings</h1>
@@ -984,10 +1288,8 @@ function showSettings() {
       </div>
       <div class="set-sec">
         <div class="set-head">Sleep timer</div>
-        <div class="sleep-chips">
-          ${mins.map(m => `<button class="chip${(m === 0 && !prefs.sleepEnd) || (m > 0 && sleepOn > m - 1 && sleepOn <= m) ? ' on' : ''}" data-m="${m}">${m === 0 ? 'Off' : m < 60 ? m + 'm' : m === 60 ? '1h' : '1h 30m'}</button>`).join('')}
-        </div>
-        <div class="set-row" id="sleep-status"><div><b id="sleep-label">${prefs.sleepEnd ? 'Music stops in' : 'No timer running'}</b><small id="sleep-sub">${prefs.sleepEnd ? 'Volume fades out over the last minute' : 'Pick a time — Sonora fades out and pauses itself'}</small></div><span class="sleep-count" id="sleep-count">${sleepOn}m</span></div>
+        <div class="set-row" id="sleep-status"><div><b id="sleep-label">${sleepTitle(st)}</b><small id="sleep-sub">${sleepSub(st)}</small></div><span class="sleep-count" id="sleep-count">${sleepCountText(st)}</span></div>
+        <button class="ghost-btn sleep-open" id="set-sleep-open">${st.running ? 'Change timer' : 'Set a sleep timer'}</button>
       </div>
       <div class="set-sec">
         <div class="set-head">Storage</div>
@@ -1010,46 +1312,180 @@ function showSettings() {
     prefs.autoScroll = !prefs.autoScroll; savePrefs();
     e.currentTarget.classList.toggle('on', prefs.autoScroll);
   });
-  view.querySelectorAll('.sleep-chips .chip').forEach(c => c.addEventListener('click', () => setSleep(+c.dataset.m)));
+  $('#set-sleep-open').addEventListener('click', () => openTimerSheet());
   $('#set-clear').addEventListener('click', () => {
-    ['sonora-home', 'sonora-artists', 'sonora-queue'].forEach(k => localStorage.removeItem(k));
+    Object.keys(localStorage).filter(k => k.startsWith('sonora-')).forEach(k => localStorage.removeItem(k));
     toast('Caches cleared');
   });
 }
 let sleepTick;
-function setSleep(min) {
-  prefs.sleepEnd = min ? Date.now() + min * 60000 : 0;
+const SLEEP_MAX_MINUTES = 600;
+let sheetPaint = null;
+
+function sleepState() { return sleepCountdown(prefs, Date.now()); }
+function sleepTitle(st) {
+  if (st.mode === 'duration') return 'Music stops in ' + formatDuration(Math.round(st.leftMs / 60000));
+  if (st.mode === 'song') return 'Music stops after this song';
+  if (st.mode === 'queue') return 'Music stops after this queue';
+  return 'No timer running';
+}
+function sleepSub(st) {
+  if (st.mode === 'duration') return `Volume fades out over the last ${Math.round(fadeWindowMs(prefs.sleepMs || st.leftMs) / 1000)}s`;
+  if (st.mode === 'off') return 'Set a time, or stop after the current song or queue';
+  return 'Fades out and pauses on its own at the end';
+}
+function sleepCountText(st) {
+  if (st.mode === 'duration') return formatClock(st.leftMs);
+  return st.running ? 'On' : 'Off';
+}
+function sleepBadgeText(st) {
+  return st.mode === 'duration' ? formatClock(st.leftMs) : st.mode === 'song' ? '♪' : '≡';
+}
+function updateSleepUI() {
+  const st = sleepState();
+  for (const [btnId, badgeId] of [['#btn-timer', '#timer-badge'], ['#fs-timer', '#fs-timer-badge']]) {
+    const btn = $(btnId);
+    if (!btn) continue;
+    btn.classList.toggle('on', st.running);
+    btn.title = st.running ? sleepTitle(st) : 'Sleep timer';
+    const badge = $(badgeId);
+    if (badge) {
+      badge.textContent = st.running ? sleepBadgeText(st) : '';
+      badge.classList.toggle('hidden', !st.running);
+    }
+  }
+  const label = $('#sleep-label');
+  if (label) {
+    label.textContent = sleepTitle(st);
+    $('#sleep-sub').textContent = sleepSub(st);
+    $('#sleep-count').textContent = sleepCountText(st);
+  }
+  if (sheetPaint) sheetPaint(st);
+}
+
+function openTimerSheet() {
+  closeMenus();
+  const wrap = document.createElement('div');
+  wrap.className = 'menu-wrap sheet-wrap';
+  const queueLeft = Math.max(0, state.queue.length - 1 - state.index);
+  const rows = (title, items) => `<div class="sheet-group">${title}</div><div class="sheet-list" role="listbox" aria-label="${title}">${items}</div>`;
+  const row = (body, attrs) => `<button class="sheet-row" ${attrs} role="option"><span class="sr-main">${body}</span><span class="sr-check" aria-hidden="true">✓</span></button>`;
+  wrap.innerHTML = `
+    <div class="sheet-backdrop" data-close></div>
+    <div class="sheet" role="dialog" aria-modal="true" aria-label="Sleep timer" tabindex="-1">
+      <div class="sheet-grip"></div>
+      <div class="sheet-head"><b>Sleep timer</b><button class="sheet-x" data-close aria-label="Close">✕</button></div>
+      <div class="sheet-now">
+        <div class="sn-row"><span class="sn-time"></span><button class="sn-off">Turn off</button></div>
+        <div class="sn-sub"></div>
+      </div>
+      ${rows('Stop after',
+        row('<b>Current song</b><small>Pauses when this track ends</small>', 'data-mode="song"') +
+        row(`<b>Current queue</b><small>${queueLeft ? queueLeft + ' more song' + (queueLeft > 1 ? 's' : '') + ' queued' : 'This is the last in the queue'}</small>`, 'data-mode="queue"'))}
+      <div class="sheet-group">Stop after a set time</div>
+      <div class="sheet-grid" role="listbox" aria-label="Stop after a set time">
+        ${SLEEP_PRESETS.map(m => row(`<b>${formatDuration(m)}</b>`, `data-min="${m}"`)).join('')}
+      </div>
+      <div class="sheet-custom">
+        <input type="number" min="1" max="${SLEEP_MAX_MINUTES}" inputmode="numeric" placeholder="Any other length in minutes" aria-label="Custom sleep timer in minutes">
+        <button class="sheet-set">Set</button>
+      </div>
+    </div>`;
+  document.body.appendChild(wrap);
+  const ac = new AbortController();
+  const shut = () => { if (sheetPaint === paint) sheetPaint = null; ac.abort(); closeMenus(); };
+
+  const paint = st => {
+    if (!document.body.contains(wrap)) return void (sheetPaint === paint && (sheetPaint = null));
+    const mins = Math.round((prefs.sleepMs || st.leftMs || 0) / 60000);
+    wrap.querySelectorAll('.sheet-row').forEach(r => {
+      const on = r.dataset.mode ? st.mode === r.dataset.mode
+        : st.mode === 'duration' && +r.dataset.min === mins;
+      r.classList.toggle('on', on);
+      r.setAttribute('aria-selected', String(on));
+    });
+    const now = wrap.querySelector('.sheet-now');
+    now.classList.toggle('hidden', !st.running);
+    now.querySelector('.sn-time').textContent = st.mode === 'duration' ? formatClock(st.leftMs)
+      : st.mode === 'song' ? '♪ This song' : st.mode === 'queue' ? '≡ This queue' : '';
+    now.querySelector('.sn-sub').textContent = sleepSub(st);
+  };
+  sheetPaint = paint;
+
+  wrap.addEventListener('click', e => {
+    const t = e.target;
+    if (t.closest('[data-close]')) return shut();
+    if (t.closest('.sn-off')) { setSleepMode('off'); return shut(); }
+    const custom = t.closest('.sheet-set');
+    if (custom) {
+      const input = wrap.querySelector('.sheet-custom input');
+      const min = parseSleepMinutes(input.value, SLEEP_MAX_MINUTES);
+      if (!min) { input.focus(); return toast(`Enter 1 to ${SLEEP_MAX_MINUTES} minutes`); }
+      setSleepMode('duration', min);
+      return shut();
+    }
+    const r = t.closest('.sheet-row');
+    if (!r) return;
+    if (r.dataset.mode) setSleepMode(r.dataset.mode);
+    else setSleepMode('duration', +r.dataset.min);
+    shut();
+  }, { signal: ac.signal });
+  wrap.querySelector('.sheet-custom input').addEventListener('keydown', e => {
+    if (e.key === 'Enter') wrap.querySelector('.sheet-set').click();
+  }, { signal: ac.signal });
+  document.addEventListener('keydown', e => { if (e.key === 'Escape') shut(); }, { signal: ac.signal });
+  wrap.querySelector('.sheet').focus();
+  paint(sleepState());
+}
+
+$('#btn-timer').addEventListener('click', e => { e.stopPropagation(); openTimerSheet(); });
+$('#fs-timer').addEventListener('click', e => { e.stopPropagation(); openTimerSheet(); });
+
+function setSleepMode(mode, minutes = 0) {
+  prefs.sleepMode = mode;
+  prefs.sleepEnd = mode === 'duration' ? Date.now() + minutes * 60000 : 0;
+  prefs.sleepMs = mode === 'duration' ? minutes * 60000 : 0;
   savePrefs();
   runSleep();
-  toast(min ? `Sleeping in ${min} min 🌙` : 'Sleep timer off');
+  toast(mode === 'off' ? 'Sleep timer off'
+    : mode === 'duration' ? `Sleep timer — stops in ${formatDuration(minutes)} 🌙`
+    : `Sleep timer — stops after this ${mode === 'song' ? 'song' : 'queue'} 🌙`);
   if (state.view === 'settings') showSettings();
+}
+function stopPlaybackForSleep() {
+  prefs.sleepMode = 'off'; prefs.sleepEnd = 0; prefs.sleepMs = 0;
+  savePrefs();
+  audio.pause();
+  audio.volume = state.lastVolume;
+  updateSleepUI();
 }
 function runSleep() {
   clearInterval(sleepTick);
-  if (!prefs.sleepEnd) return;
+  updateSleepUI();
+  if (sleepState().mode !== 'duration') return;
+  const fadeMs = fadeWindowMs(prefs.sleepMs || sleepState().leftMs);
   sleepTick = setInterval(() => {
-    const left = prefs.sleepEnd - Date.now();
-    if (left <= 0) {
+    const st = sleepState();
+    if (!st.running) {
       clearInterval(sleepTick);
-      prefs.sleepEnd = 0; savePrefs();
-      audio.pause(); audio.volume = 0.9;
+      stopPlaybackForSleep();
       toast('Sleep timer — goodnight 🌙');
       if (state.view === 'settings') showSettings();
       return;
     }
-    if (left < 60000) {
-      const target = Math.max(0.02, left / 60000 * 0.9);
-      if (target < audio.volume) audio.volume = target;
-    }
-    const c = $('#sleep-count');
-    if (c) c.textContent = Math.ceil(left / 60000) + 'm';
+    const target = sleepFadeVolume(st.leftMs, fadeMs, state.lastVolume);
+    if (target < audio.volume) audio.volume = target;
+    updateSleepUI();
   }, 1000);
 }
 
 /* ---------- boot ---------- */
 audio.volume = 0.9;
 renderPlaylists();
-if (prefs.sleepEnd && prefs.sleepEnd > Date.now()) runSleep(); else { prefs.sleepEnd = 0; savePrefs(); }
+if (sleepState().mode === 'off' && (prefs.sleepEnd || prefs.sleepMode !== 'off')) {
+  prefs.sleepMode = 'off'; prefs.sleepEnd = 0; prefs.sleepMs = 0; savePrefs();
+}
+runSleep();
 const q0 = new URLSearchParams(location.search).get('q');
 if (q0) {
   setView('search'); showSearch();
