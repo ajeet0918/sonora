@@ -639,3 +639,9 @@ input[type=range]::-webkit-slider-thumb { -webkit-appearance: none; width: 12px;
 .eq-row small { color: var(--muted); font-size: 12px; }
 .eq-row input[type="range"] { width: 100%; }
 .eq-val { font-size: 12.5px; text-align: right; font-variant-numeric: tabular-nums; }
+
+/* ---------- offline downloads ---------- */
+.act-dl.on { color: var(--hot); }
+.act-dl.busy { opacity: .45; animation: dlpulse 1s ease-in-out infinite; }
+@keyframes dlpulse { 50% { opacity: .9; } }
+.ghost-btn:disabled { opacity: .45; cursor: default; }

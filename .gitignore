@@ -4,3 +4,6 @@ android/app/build/
 android/build/
 android/local.properties
 *.log
+android/keystore.properties
+*.jks
+*.keystore

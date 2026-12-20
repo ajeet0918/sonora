@@ -15,11 +15,12 @@ const {
   SLEEP_PRESETS, formatDuration, sleepCountdown, stopsAfterCurrent,
   SEED_SHELVES, shelfKey, POD_SEED_SEARCHES, dedupeShows, pickSeededShows, mapPodcastShows, parsePodcastFeed, podcastEpisodeSong,
   queueMove, queueRemove, queuePlayNext, isNewerVersion, EQ_BANDS, EQ_PRESETS, normalizeEqBands,
+  formatBytes, mediaPositionMs,
 } = window.SonoraCore;
 
 // Bumped with every release; version.json on the repo is what the app compares
 // against, so this constant and that file are the whole update channel.
-const APP_VERSION = '1.8';
+const APP_VERSION = '1.9';
 const UPDATE_URL = 'https://raw.githubusercontent.com/ajeet0918/sonora/main/version.json';
 
 // A truncated or hand-corrupted value (quota eviction mid-write on Android)
@@ -49,6 +50,7 @@ const state = {
 
 const audio = $('#audio');
 let resumePos = 0;
+let loadSeq = 0;
 
 /* ---------- equalizer ----------
    A five-biquad WebAudio chain taps the shared <audio> element. Chrome only
@@ -167,6 +169,188 @@ function tintFromArt(url) {
   img.src = url;
 }
 
+/* ---------- offline downloads ----------
+   Metadata and audio blobs sit in separate IndexedDB stores so boot only reads
+   small records; blobs load lazily on play and play back from a blob URL, which
+   stays same-origin and therefore still feeds the WebAudio equalizer. Podcast
+   enclosures are cross-origin and cannot be fetched, so they are never offered. */
+const OFFLINE_DB = 'sonora-offline';
+const offlineIds = new Set();
+const offlineMeta = new Map();
+const offlineUrls = new Map();
+const offlineBusy = new Map();
+let offlineDbPromise = null;
+const DL_ICON = '<svg viewBox="0 0 24 24"><path d="M11 4h2v8.2l3.3-3.3 1.4 1.4L12 16 6.3 10.3l1.4-1.4L11 12.2zM5 18h14v2H5z"/></svg>';
+const DL_DONE_ICON = '<svg viewBox="0 0 24 24"><path d="M9 16.2 4.8 12l-1.4 1.4L9 19 21 7l-1.4-1.4z"/></svg>';
+
+function offlineDb() {
+  if (offlineDbPromise) return offlineDbPromise;
+  offlineDbPromise = new Promise((resolve, reject) => {
+    if (!window.indexedDB) return reject(new Error('IndexedDB unavailable'));
+    const req = indexedDB.open(OFFLINE_DB, 1);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains('meta')) db.createObjectStore('meta', { keyPath: 'id' });
+      if (!db.objectStoreNames.contains('blobs')) db.createObjectStore('blobs', { keyPath: 'id' });
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error || new Error('IndexedDB failed'));
+  });
+  offlineDbPromise.catch(() => { offlineDbPromise = null; });
+  return offlineDbPromise;
+}
+function offlineReq(req) {
+  return new Promise((resolve, reject) => {
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error || new Error('IndexedDB request failed'));
+  });
+}
+function offlineTx(stores, mode, fn) {
+  return offlineDb().then(db => new Promise((resolve, reject) => {
+    const tx = db.transaction(stores, mode);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error || new Error('IndexedDB write failed'));
+    tx.onabort = () => reject(tx.error || new Error('IndexedDB write aborted'));
+    fn(tx);
+  }));
+}
+async function offlineInit() {
+  try {
+    const db = await offlineDb();
+    const metas = await offlineReq(db.transaction('meta', 'readonly').objectStore('meta').getAll());
+    offlineMeta.clear();
+    offlineIds.clear();
+    (metas || []).forEach(m => { if (m && m.id) { offlineMeta.set(m.id, m); offlineIds.add(m.id); } });
+    try { navigator.storage && navigator.storage.persist && navigator.storage.persist().catch(() => {}); } catch {}
+  } catch {}
+  syncDownloadButtons();
+}
+function offlineSave(s, blob) {
+  const meta = { id: s.id, title: s.title, artist: s.artist, art: s.art, duration: s.duration || 0,
+    enc: s.enc || '', album: s.album || '', size: blob.size, savedAt: Date.now() };
+  return offlineTx(['meta', 'blobs'], 'readwrite', tx => {
+    tx.objectStore('meta').put(meta);
+    tx.objectStore('blobs').put({ id: s.id, blob });
+  }).then(() => meta);
+}
+async function offlineRemove(id, keepUrl) {
+  const url = offlineUrls.get(id);
+  if (url && !keepUrl) { URL.revokeObjectURL(url); offlineUrls.delete(id); }
+  offlineMeta.delete(id);
+  offlineIds.delete(id);
+  await offlineTx(['meta', 'blobs'], 'readwrite', tx => {
+    tx.objectStore('meta').delete(id);
+    tx.objectStore('blobs').delete(id);
+  });
+}
+function offlinePruneUrls(keepId) {
+  for (const [id, url] of [...offlineUrls]) {
+    if (id !== keepId && !offlineIds.has(id)) { URL.revokeObjectURL(url); offlineUrls.delete(id); }
+  }
+}
+async function offlineAudioUrl(id) {
+  if (offlineUrls.has(id)) return offlineUrls.get(id);
+  const db = await offlineDb();
+  const rec = await offlineReq(db.transaction('blobs', 'readonly').objectStore('blobs').get(id));
+  if (!rec || !rec.blob) return null;
+  const url = URL.createObjectURL(rec.blob);
+  offlineUrls.set(id, url);
+  return url;
+}
+async function downloadTrack(s, quiet) {
+  if (!s || !s.id || s.ext) return false;
+  if (offlineIds.has(s.id)) return true;
+  if (offlineBusy.has(s.id)) return false;
+  offlineBusy.set(s.id, 'downloading');
+  syncDownloadButtons();
+  try {
+    const r = await fetch(streamURL(s));
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const blob = await r.blob();
+    if (!blob.size) throw new Error('Empty audio');
+    const old = offlineUrls.get(s.id);
+    if (old) { URL.revokeObjectURL(old); offlineUrls.delete(s.id); }
+    const meta = await offlineSave(s, blob);
+    offlineIds.add(s.id);
+    offlineMeta.set(s.id, meta);
+    if (!quiet) toast(`Saved "${s.title}" offline`);
+    return true;
+  } catch {
+    if (!quiet) toast(`Could not download "${s.title}"`);
+    return false;
+  } finally {
+    offlineBusy.delete(s.id);
+    syncDownloadButtons();
+    refreshStorageUI();
+  }
+}
+async function toggleDownload(s) {
+  if (!s || !s.id || s.ext || offlineBusy.has(s.id)) return;
+  if (offlineIds.has(s.id)) {
+    offlineBusy.set(s.id, 'removing');
+    syncDownloadButtons();
+    const cur = state.queue[state.index];
+    try {
+      await offlineRemove(s.id, !!(cur && cur.id === s.id));
+      toast(`Removed "${s.title}" from offline`);
+    } catch {
+      toast('Could not remove download');
+    }
+    offlineBusy.delete(s.id);
+    syncDownloadButtons();
+    refreshStorageUI();
+    return;
+  }
+  await downloadTrack(s);
+}
+async function downloadMany(songs, btn) {
+  const list = dedupeSongs((songs || []).filter(s => s && s.id && !s.ext));
+  const todo = list.filter(s => !offlineIds.has(s.id));
+  if (!todo.length) { toast('Already saved offline'); return; }
+  if (btn) { btn.disabled = true; btn.textContent = `Downloading 0/${todo.length}…`; }
+  let ok = 0;
+  for (let i = 0; i < todo.length; i++) {
+    if (btn) btn.textContent = `Downloading ${i + 1}/${todo.length}…`;
+    if (await downloadTrack(todo[i], true)) ok++;
+  }
+  if (btn) { btn.disabled = false; btn.textContent = '⤓ Download'; }
+  toast(ok ? `Saved ${ok} song${ok > 1 ? 's' : ''} offline` : 'Nothing could be downloaded');
+  refreshStorageUI();
+}
+function offlineSummary() {
+  let bytes = 0;
+  offlineMeta.forEach(m => { bytes += Number(m.size) || 0; });
+  return { count: offlineIds.size, bytes };
+}
+function refreshStorageUI() {
+  const sub = $('#set-dl-sub'), btn = $('#set-dl-clear');
+  if (!sub) return;
+  const { count, bytes } = offlineSummary();
+  sub.textContent = count
+    ? `${count} song${count > 1 ? 's' : ''} · ${formatBytes(bytes)} on this device`
+    : 'Save songs or playlists to play without a connection';
+  if (btn) btn.disabled = !count;
+}
+function syncDownloadButtons() {
+  document.querySelectorAll('.act-dl').forEach(btn => {
+    const row = btn.closest('[data-id]');
+    const id = row && row.dataset.id;
+    if (!id) return;
+    const on = offlineIds.has(id), busy = offlineBusy.get(id);
+    const stateKey = on ? 'on' : 'off';
+    btn.classList.toggle('on', on);
+    btn.classList.toggle('busy', !!busy);
+    btn.disabled = !!busy;
+    if (btn.dataset.dl !== stateKey) {
+      btn.innerHTML = on ? DL_DONE_ICON : DL_ICON;
+      btn.dataset.dl = stateKey;
+    }
+    btn.title = busy ? (busy === 'removing' ? 'Removing…' : 'Downloading…')
+      : on ? 'Remove download' : 'Download for offline';
+    btn.setAttribute('aria-label', btn.title);
+  });
+}
+
 /* ---------- track rendering ---------- */
 function cardHTML(s, shelf) {
   return `<div class="card" role="button" tabindex="0" data-id="${esc(s.id)}" ${shelf ? `data-shelf="${shelf}"` : ''} data-raw='${rawAttr(s)}' aria-label="${esc(s.title)} by ${esc(s.artist)}">
@@ -178,6 +362,8 @@ function cardHTML(s, shelf) {
 }
 function trackHTML(s, context) {
   const isCur = state.queue[state.index] && state.queue[state.index].id === s.id;
+  const dl = offlineIds.has(s.id);
+  const dlBtn = s.ext ? '' : `<button class="icon-btn sm act-dl${dl ? ' on' : ''}" data-dl="${dl ? 'on' : 'off'}" title="${dl ? 'Remove download' : 'Download for offline'}" aria-label="${dl ? 'Remove download' : 'Download for offline'}">${dl ? DL_DONE_ICON : DL_ICON}</button>`;
   return `<div class="track${isCur ? ' playing' : ''}" data-id="${esc(s.id)}" data-raw='${rawAttr(s)}' data-ctx="${context}">
     <img loading="lazy" src="${esc(s.art)}" alt="">
     <div style="min-width:0">
@@ -187,6 +373,7 @@ function trackHTML(s, context) {
     <div style="display:flex;align-items:center;gap:12px">
       <span class="dur">${fmt(s.duration)}</span>
       <div class="row-actions">
+        ${dlBtn}
         <button class="icon-btn sm act-like" title="Like"><svg viewBox="0 0 24 24"><path d="M12 21s-7.5-4.9-10-9.2C.4 8.6 2.4 5 5.9 5c2 0 3.3 1.1 4.1 2.3h4c.8-1.2 2.1-2.3 4.1-2.3 3.5 0 5.5 3.6 3.9 6.8C19.5 16.1 12 21 12 21z"/></svg></button>
         <button class="icon-btn sm act-add" title="Add to playlist"><svg viewBox="0 0 24 24"><path d="M11 5h2v6h6v2h-6v6h-2v-6H5v-2h6z"/></svg></button>
       </div>
@@ -200,6 +387,7 @@ function bindTrackClicks(root) {
   root.querySelectorAll('.card, .track').forEach(el => {
     el.addEventListener('click', e => {
       const song = JSON.parse(decodeURIComponent(el.dataset.raw));
+      if (e.target.closest('.act-dl')) { e.stopPropagation(); return toggleDownload(song); }
       if (e.target.closest('.act-like')) return like(song);
       if (e.target.closest('.act-add')) return openAddMenu(e.target.closest('.act-add'), song);
       // The play badge means "start here", the card itself means "open the list".
@@ -235,40 +423,60 @@ function streamURL(s) {
 function loadCurrent(cue) {
   const s = state.queue[state.index];
   if (!s) return;
-  xfadeFired = false;
-  audio.volume = 0.9;
-  audio.src = streamURL(s);
-  // A boot cue restores the last session paused, at position: the row and the
-  // elapsed time come back, but making noise stays the user's first tap.
-  resumePos = cue ? (Number(s.resumePos) || 0) : 0;
-  if (!cue) audio.play().catch(() => {});
-  setEqRouted(!s.ext);
-  $('#p-title').textContent = s.title;
-  $('#p-artist').textContent = s.artist;
-  $('#fs-title').textContent = s.title;
-  $('#fs-artist').textContent = s.artist;
-  $('#p-art').src = s.art;
-  $('#fs-art').src = s.art;
-  tintFromArt(s.art);
-  if ($('#fs-lyrics').classList.contains('open')) { lyLines = null; lyActive = -1; ensureLyricsFor(s); }
-  else closeLyrics();
-  $('#btn-like').classList.toggle('liked', state.liked.some(x => isSameRecording(x, s)));
-  $('#fs-like-btn').classList.toggle('liked', state.liked.some(x => isSameRecording(x, s)));
-  if (!state.history[0] || !isSameRecording(state.history[0], s)) {
-    state.history = dedupeSongs([s, ...state.history.filter(x => !isSameRecording(x, s))]).slice(0, 40);
-    saveStorage();
+  const tok = ++loadSeq;
+  const start = (src, sameOrigin) => {
+    if (tok !== loadSeq) return;
+    offlinePruneUrls(s.id);
+    xfadeFired = false;
+    audio.volume = 0.9;
+    audio.src = src;
+    // A boot cue restores the last session paused, at position: the row and the
+    // elapsed time come back, but making noise stays the user's first tap.
+    resumePos = cue ? (Number(s.resumePos) || 0) : 0;
+    if (!cue) audio.play().catch(() => {});
+    setEqRouted(sameOrigin);
+    $('#p-title').textContent = s.title;
+    $('#p-artist').textContent = s.artist;
+    $('#fs-title').textContent = s.title;
+    $('#fs-artist').textContent = s.artist;
+    $('#p-art').src = s.art;
+    $('#fs-art').src = s.art;
+    tintFromArt(s.art);
+    if ($('#fs-lyrics').classList.contains('open')) { lyLines = null; lyActive = -1; ensureLyricsFor(s); }
+    else closeLyrics();
+    $('#btn-like').classList.toggle('liked', state.liked.some(x => isSameRecording(x, s)));
+    $('#fs-like-btn').classList.toggle('liked', state.liked.some(x => isSameRecording(x, s)));
+    if (!state.history[0] || !isSameRecording(state.history[0], s)) {
+      state.history = dedupeSongs([s, ...state.history.filter(x => !isSameRecording(x, s))]).slice(0, 40);
+      saveStorage();
+    }
+    renderQueue();
+    markPlayingRow();
+    writeCache('sonora-queue', { q: state.queue, i: state.index, pos: cue ? resumePos : 0 });
+    nativeMedia({ ev: 'meta', title: s.title, artist: s.artist, art: s.art,
+      dur: (s.duration || 0) * 1000, pos: Math.round(resumePos * 1000) });
+  };
+  if (offlineIds.has(s.id)) {
+    offlineAudioUrl(s.id)
+      .then(url => start(url || streamURL(s), !!url || !s.ext))
+      .catch(() => { if (tok === loadSeq) start(streamURL(s), !s.ext); });
+    return;
   }
-  renderQueue();
-  markPlayingRow();
-  writeCache('sonora-queue', { q: state.queue, i: state.index, pos: cue ? resumePos : 0 });
-  nativeMedia({ ev: 'meta', title: s.title, artist: s.artist, art: s.art, dur: (s.duration || 0) * 1000 });
+  start(streamURL(s), !s.ext);
 }
-window.mediaCmd = c => {
+window.mediaCmd = (c, v) => {
   if (c === 'play') { if (audio.paused) $('#btn-play').click(); }
   else if (c === 'pause') { if (!audio.paused) $('#btn-play').click(); }
   else if (c === 'toggle') $('#btn-play').click();
   else if (c === 'next') next(true);
   else if (c === 'prev') prev();
+  else if (c === 'seek') {
+    const ms = Number(v);
+    if (Number.isFinite(ms) && ms >= 0 && audio.src) {
+      const max = Number.isFinite(audio.duration) ? audio.duration : Infinity;
+      try { audio.currentTime = Math.min(ms / 1000, max); } catch {}
+    }
+  }
 };
 function markPlayingRow() {
   const cur = state.queue[state.index];
@@ -296,14 +504,27 @@ function prev() {
   if (state.index > 0) { state.index--; loadCurrent(); }
 }
 
-audio.addEventListener('play', () => { state.playing = true; syncPlayIcons(); nativeMedia({ ev: 'state', playing: true }); });
-audio.addEventListener('pause', () => { state.playing = false; syncPlayIcons(); nativeMedia({ ev: 'state', playing: false }); saveQueuePos(); });
+function sendMediaPos() {
+  const m = mediaPositionMs(audio.currentTime, audio.duration);
+  nativeMedia({ ev: 'pos', pos: m.pos, dur: m.dur });
+}
+audio.addEventListener('play', () => {
+  state.playing = true; syncPlayIcons();
+  nativeMedia({ ev: 'state', playing: true, ...mediaPositionMs(audio.currentTime, audio.duration) });
+});
+audio.addEventListener('pause', () => {
+  state.playing = false; syncPlayIcons();
+  nativeMedia({ ev: 'state', playing: false, ...mediaPositionMs(audio.currentTime, audio.duration) });
+  saveQueuePos();
+});
 audio.addEventListener('loadedmetadata', () => {
   // Seek once the duration is known: a restored mid-song position lands the
   // player where the user left it before the first play.
   if (resumePos > 1 && isFinite(audio.duration) && audio.duration > resumePos + 1) audio.currentTime = resumePos;
   resumePos = 0;
+  sendMediaPos();
 });
+audio.addEventListener('seeked', sendMediaPos);
 let lastPosWrite = 0;
 function saveQueuePos() {
   lastPosWrite = Date.now();
@@ -1078,11 +1299,13 @@ function showPlaylist(id) {
     </div>
     <div class="pl-actions">
       <button class="grad-btn" id="pl-play">▶ Play</button>
+      <button class="ghost-btn" id="pl-dl-all"${pl.songs.some(s => s && s.id && !s.ext) ? '' : ' disabled'}>⤓ Download</button>
       ${liked ? '' : `<button class="ghost-btn danger" id="pl-del">Delete</button>`}
     </div>
     ${pl.songs.length ? `<div class="tracks">${pl.songs.map(s => trackHTML(s, id)).join('')}</div>` : `<div class="empty"><span class="big-emoji">🎧</span>Nothing here yet — hit the + on any song.</div>`}`;
   bindTrackClicks(view);
   $('#pl-play').addEventListener('click', () => pl.songs.length && playGroup(pl.songs, 0));
+  $('#pl-dl-all').addEventListener('click', e => downloadMany(pl.songs, e.currentTarget));
   $('#pl-del')?.addEventListener('click', () => {
     if (!confirm(`Delete playlist "${pl.name}"?`)) return;
     state.playlists = state.playlists.filter(p => p.id !== id);
@@ -1394,6 +1617,7 @@ artWrap.addEventListener('touchend', () => {
 function showSettings() {
   setView('settings');
   const st = sleepState();
+  const off = offlineSummary();
   view.innerHTML = `
     <div class="set-wrap">
       <h1 class="set-title">Settings</h1>
@@ -1434,6 +1658,12 @@ function showSettings() {
       <div class="set-sec">
         <div class="set-head">Storage</div>
         <div class="set-row">
+          <div><b>Offline downloads</b><small id="set-dl-sub">${off.count
+            ? `${off.count} song${off.count > 1 ? 's' : ''} · ${formatBytes(off.bytes)} on this device`
+            : 'Save songs or playlists to play without a connection'}</small></div>
+          <button class="ghost-btn" id="set-dl-clear"${off.count ? '' : ' disabled'}>Remove all</button>
+        </div>
+        <div class="set-row">
           <div><b>Clear caches</b><small>Home mix, artists and last queue are kept for instant loads</small></div>
           <button class="ghost-btn" id="set-clear">Clear</button>
         </div>
@@ -1457,6 +1687,20 @@ function showSettings() {
   $('#set-clear').addEventListener('click', () => {
     Object.keys(localStorage).filter(k => k.startsWith('sonora-')).forEach(k => localStorage.removeItem(k));
     toast('Caches cleared');
+  });
+  $('#set-dl-clear').addEventListener('click', async () => {
+    const ids = [...offlineIds];
+    if (!ids.length) return;
+    if (!confirm('Remove all downloaded songs from this device?')) return;
+    const cur = state.queue[state.index];
+    try {
+      for (const id of ids) await offlineRemove(id, !!(cur && cur.id === id));
+      toast('Offline downloads removed');
+    } catch {
+      toast('Could not remove some downloads');
+    }
+    refreshStorageUI();
+    syncDownloadButtons();
   });
   $('#set-eq').addEventListener('click', e => {
     prefs.eq.on = !prefs.eq.on; savePrefs();
@@ -1689,21 +1933,24 @@ if (sleepState().mode === 'off' && (prefs.sleepEnd || prefs.sleepMode !== 'off')
   prefs.sleepMode = 'off'; prefs.sleepEnd = 0; prefs.sleepMs = 0; savePrefs();
 }
 runSleep();
-const q0 = new URLSearchParams(location.search).get('q');
-if (q0) {
-  setView('search'); showSearch();
-  $('#search-input').value = q0; runSearch(q0); loadSuggestions(q0);
-} else {
-  setView('home');
-  showHome();
-  const savedQ = readCache('sonora-queue', 30 * 24 * 3600e3);
-  if (savedQ && savedQ.q && savedQ.q.length) {
-    state.queue = savedQ.q;
-    state.index = Math.min(savedQ.i, savedQ.q.length - 1);
-    const cur = state.queue[state.index];
-    if (cur && Number(savedQ.pos) > 1) cur.resumePos = Number(savedQ.pos);
-    loadCurrent(true);
+(async function boot() {
+  await offlineInit();
+  const q0 = new URLSearchParams(location.search).get('q');
+  if (q0) {
+    setView('search'); showSearch();
+    $('#search-input').value = q0; runSearch(q0); loadSuggestions(q0);
+  } else {
+    setView('home');
+    showHome();
+    const savedQ = readCache('sonora-queue', 30 * 24 * 3600e3);
+    if (savedQ && savedQ.q && savedQ.q.length) {
+      state.queue = savedQ.q;
+      state.index = Math.min(savedQ.i, savedQ.q.length - 1);
+      const cur = state.queue[state.index];
+      if (cur && Number(savedQ.pos) > 1) cur.resumePos = Number(savedQ.pos);
+      loadCurrent(true);
+    }
   }
-}
+})();
 addEventListener('pagehide', () => { if (state.queue.length && state.index >= 0) saveQueuePos(); });
 setTimeout(() => checkUpdate(false), 4000);

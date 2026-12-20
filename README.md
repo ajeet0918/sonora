@@ -11,7 +11,7 @@ a library that lives on your device. Runs on Android, Windows, Linux and macOS.
 
 | Platform | Get it |
 |---|---|
-| **Android** | **[Sonora-v1.8.apk](https://github.com/ajeet0918/sonora/raw/main/Sonora-v1.8.apk)** — tap, install, done (allow "unknown sources"). Fully standalone, nothing else to set up. |
+| **Android** | **[Sonora-v1.9.apk](https://github.com/ajeet0918/sonora/raw/main/Sonora-v1.9.apk)** — tap, install, done (allow "unknown sources"). Fully standalone, nothing else to set up. |
 | **Windows** | [Download ZIP](https://github.com/ajeet0918/sonora/archive/refs/heads/main.zip) → unzip → double-click `sonora.bat` |
 | **Linux** | `git clone https://github.com/ajeet0918/sonora.git && cd sonora && ./sonora.sh` |
 | **macOS** | `git clone https://github.com/ajeet0918/sonora.git && cd sonora && npm start` → open http://localhost:8569 |
@@ -34,6 +34,18 @@ Desktop requires [Node.js](https://nodejs.org) ≥ 18.
 cd android
 ./gradlew assembleDebug   # APK → app/build/outputs/apk/debug/
 ```
+
+## Cut a release
+
+```bash
+node scripts/make-keystore.js              # once: creates the local signing key + git-ignored android/keystore.properties
+node scripts/release.js 1.9 --notes "What's new"
+```
+
+The release script bumps the app version, `version.json`, the README APK link and Gradle's
+`versionName`/`versionCode`, syncs `web/` into the Android assets, runs the tests, builds a
+signed release APK and copies it to the repo root as `Sonora-vX.Y.apk`. Nothing is committed
+or pushed for you.
 
 ## License
 

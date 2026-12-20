@@ -433,6 +433,23 @@
     return out;
   }
 
+  function formatBytes(n) {
+    const v = Number(n);
+    if (!Number.isFinite(v) || v <= 0) return '0 B';
+    if (v < 1024) return Math.floor(v) + ' B';
+    const units = ['KB', 'MB', 'GB', 'TB'];
+    let size = v / 1024, i = 0;
+    while (size >= 1024 && i < units.length - 1) { size /= 1024; i++; }
+    return size.toFixed(1).replace(/\.0$/, '') + ' ' + units[i];
+  }
+  function mediaPositionMs(cur, dur) {
+    const c = Number(cur), d = Number(dur);
+    return {
+      pos: Number.isFinite(c) && c > 0 ? Math.round(c * 1000) : 0,
+      dur: Number.isFinite(d) && d > 0 ? Math.round(d * 1000) : 0,
+    };
+  }
+
   return {
     normalizeText, isSameRecording, dedupeSongs, progressRatio,
     artistKey, splitArtists, artistMatches, isArtistSaved, toggleSavedArtist, formatClock,
@@ -440,5 +457,6 @@
     dedupeSections, SLEEP_PRESETS, formatDuration, sleepCountdown, stopsAfterCurrent, DEDUPE_TOLERANCE_S,
     SEED_SHELVES, shelfKey, POD_SEED_SEARCHES, dedupeShows, pickSeededShows, mapPodcastShows, parsePodcastFeed, isSafeFeedUrl, podcastEpisodeSong,
     queueMove, queueRemove, queuePlayNext, isNewerVersion, EQ_BANDS, EQ_PRESETS, normalizeEqBands,
+    formatBytes, mediaPositionMs,
   };
 });

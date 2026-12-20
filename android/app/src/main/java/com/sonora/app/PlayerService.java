@@ -40,6 +40,7 @@ public class PlayerService extends Service {
     private String artUrl = "";
     private String title = "Sonora", artist = "Find something you love";
     private boolean playing;
+    private long posMs = 0, durMs = 0;
 
     static synchronized WebView ensure(Context ctx) {
         if (web == null) {
@@ -55,7 +56,7 @@ public class PlayerService extends Service {
             s.setLoadWithOverviewMode(true);
             s.setSupportZoom(false);
             s.setBuiltInZoomControls(false);
-            WebView.setWebContentsDebuggingEnabled(true);
+            WebView.setWebContentsDebuggingEnabled(BuildConfig.DEBUG);
             w.setWebViewClient(new WebViewClient());
             w.addJavascriptInterface(new Bridge(), "Sonora");
             w.loadUrl("http://127.0.0.1:" + SonoraServer.PORT + "/");
@@ -64,11 +65,15 @@ public class PlayerService extends Service {
         return web;
     }
 
-    static void cmd(String c) {
+    static void cmd(String c) { cmd(c, -1); }
+
+    static void cmd(String c, long arg) {
         WebView w = web;
         PlayerService s = inst;
-        if (w != null && s != null)
-            s.ui.post(() -> w.evaluateJavascript("window.mediaCmd&&mediaCmd('" + c + "')", null));
+        if (w != null && s != null) {
+            String call = arg >= 0 ? "mediaCmd('" + c + "'," + arg + ")" : "mediaCmd('" + c + "')";
+            s.ui.post(() -> w.evaluateJavascript("window.mediaCmd&&" + call, null));
+        }
     }
 
     static class Bridge {
@@ -84,16 +89,24 @@ public class PlayerService extends Service {
                     s.artist = o.optString("artist", "");
                     String art = o.optString("art", "");
                     long dur = o.optLong("dur", 0);
+                    s.durMs = dur;
+                    s.posMs = Math.max(0, o.optLong("pos", 0));
                     MediaMetadata.Builder mb = new MediaMetadata.Builder()
                             .putString(MediaMetadata.METADATA_KEY_TITLE, s.title)
                             .putString(MediaMetadata.METADATA_KEY_ARTIST, s.artist)
                             .putLong(MediaMetadata.METADATA_KEY_DURATION, dur);
                     if (s.session != null) s.session.setMetadata(mb.build());
                     if (!art.equals(s.artUrl)) { s.artUrl = art; s.loadArt(art); }
-                    else s.refresh();
+                    s.refresh();
                 } else if ("state".equals(ev)) {
                     s.playing = o.optBoolean("playing");
+                    s.posMs = Math.max(0, o.optLong("pos", s.posMs));
+                    s.durMs = o.optLong("dur", s.durMs);
                     s.refresh();
+                } else if ("pos".equals(ev)) {
+                    s.posMs = Math.max(0, o.optLong("pos", s.posMs));
+                    s.durMs = o.optLong("dur", s.durMs);
+                    s.refreshStateOnly();
                 } else if ("update".equals(ev)) {
                     s.notifyUpdate(o.optString("title", "Sonora update"),
                             o.optString("body", ""),
@@ -134,6 +147,11 @@ public class PlayerService extends Service {
             @Override public void onPause() { cmd("pause"); }
             @Override public void onSkipToNext() { cmd("next"); }
             @Override public void onSkipToPrevious() { cmd("prev"); }
+            @Override public void onSeekTo(long pos) {
+                posMs = Math.max(0, pos);
+                refreshStateOnly();
+                cmd("seek", posMs);
+            }
         });
         start();
     }
@@ -175,14 +193,24 @@ public class PlayerService extends Service {
         return PendingIntent.getBroadcast(this, code, i, PendingIntent.FLAG_IMMUTABLE);
     }
 
+    private PlaybackState playbackState() {
+        return new PlaybackState.Builder()
+                .setActions(PlaybackState.ACTION_PLAY | PlaybackState.ACTION_PAUSE | PlaybackState.ACTION_PLAY_PAUSE
+                        | PlaybackState.ACTION_SKIP_TO_NEXT | PlaybackState.ACTION_SKIP_TO_PREVIOUS
+                        | PlaybackState.ACTION_SEEK_TO)
+                .setState(playing ? PlaybackState.STATE_PLAYING : PlaybackState.STATE_PAUSED,
+                        Math.max(0, posMs), playing ? 1f : 0f)
+                .build();
+    }
+
+    private void refreshStateOnly() {
+        if (session == null) return;
+        session.setPlaybackState(playbackState());
+    }
+
     void refresh() {
         if (session == null) return;
-        long pos = 0;
-        session.setPlaybackState(new PlaybackState.Builder()
-                .setActions(PlaybackState.ACTION_PLAY | PlaybackState.ACTION_PAUSE | PlaybackState.ACTION_PLAY_PAUSE
-                        | PlaybackState.ACTION_SKIP_TO_NEXT | PlaybackState.ACTION_SKIP_TO_PREVIOUS)
-                .setState(playing ? PlaybackState.STATE_PLAYING : PlaybackState.STATE_PAUSED, pos, 1f)
-                .build());
+        session.setPlaybackState(playbackState());
         nm.notify(NOTIF_ID, base().build());
     }
 

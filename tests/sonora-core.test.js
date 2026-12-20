@@ -6,6 +6,7 @@ const {
   dedupeSections, SLEEP_PRESETS, formatDuration, sleepCountdown, stopsAfterCurrent, DEDUPE_TOLERANCE_S,
   SEED_SHELVES, shelfKey, POD_SEED_SEARCHES, dedupeShows, pickSeededShows, mapPodcastShows, parsePodcastFeed, isSafeFeedUrl, podcastEpisodeSong,
   queueMove, queueRemove, queuePlayNext, isNewerVersion, EQ_BANDS, EQ_PRESETS, normalizeEqBands,
+  formatBytes, mediaPositionMs,
 } = require('../web/sonora-core.js');
 
 test('splitArtists breaks credits only at whole separator words', () => {
@@ -500,4 +501,25 @@ test('normalizeEqBands sanitises stored gains to five clamped numbers', () => {
   assert.deepEqual(normalizeEqBands(null), [0, 0, 0, 0, 0]);
   assert.deepEqual(normalizeEqBands([3, 'x', 30, -40, 7, 9]), [3, 0, 12, -12, 7]);
   assert.deepEqual(normalizeEqBands('nope'), [0, 0, 0, 0, 0]);
+});
+
+/* ---------- offline downloads + media session position ---------- */
+
+test('formatBytes renders compact human sizes across unit boundaries', () => {
+  assert.equal(formatBytes(0), '0 B');
+  assert.equal(formatBytes(512), '512 B');
+  assert.equal(formatBytes(1024), '1 KB');
+  assert.equal(formatBytes(1536), '1.5 KB');
+  assert.equal(formatBytes(1024 * 1024), '1 MB');
+  assert.equal(formatBytes(3.5 * 1024 * 1024), '3.5 MB');
+  assert.equal(formatBytes(2 * 1024 ** 3), '2 GB');
+  assert.equal(formatBytes(-4), '0 B');
+  assert.equal(formatBytes(NaN), '0 B');
+});
+
+test('mediaPositionMs clamps and rounds player clocks for the Android media session', () => {
+  assert.deepEqual(mediaPositionMs(12.345, 200), { pos: 12345, dur: 200000 });
+  assert.deepEqual(mediaPositionMs(-5, NaN), { pos: 0, dur: 0 });
+  assert.deepEqual(mediaPositionMs(Infinity, 10), { pos: 0, dur: 10000 });
+  assert.deepEqual(mediaPositionMs(1.2345, 0), { pos: 1235, dur: 0 });
 });
