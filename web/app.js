@@ -20,7 +20,7 @@ const {
 
 // Bumped with every release; version.json on the repo is what the app compares
 // against, so this constant and that file are the whole update channel.
-const APP_VERSION = '1.9';
+const APP_VERSION = '1.10';
 const UPDATE_URL = 'https://raw.githubusercontent.com/ajeet0918/sonora/main/version.json';
 
 // A truncated or hand-corrupted value (quota eviction mid-write on Android)

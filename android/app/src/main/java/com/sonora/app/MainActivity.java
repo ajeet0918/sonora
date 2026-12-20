@@ -9,7 +9,6 @@ import android.view.ViewGroup;
 import android.webkit.WebView;
 
 public class MainActivity extends Activity {
-    private SonoraServer server;
     private WebView web;
 
     @Override
@@ -17,12 +16,7 @@ public class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
         getWindow().setStatusBarColor(0xFF07070D);
         getWindow().setNavigationBarColor(0xFF07070D);
-        try {
-            server = new SonoraServer(getAssets());
-            server.start();
-        } catch (Exception e) {
-            throw new RuntimeException("Sonora server failed to start", e);
-        }
+        SonoraServer.ensureStarted(getAssets());
         if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
                 != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS}, 1);
@@ -47,15 +41,7 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
-        // WebView + server live on in PlayerService so music keeps playing
-        if (isFinishing() && server != null) {
-            new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() -> {
-                if (PlayerService.inst == null && server != null) {
-                    server.stop();
-                    server = null;
-                }
-            }, 3000);
-        }
+        // WebView + server live on with the process so music keeps playing
         super.onDestroy();
     }
 }

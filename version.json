@@ -1,5 +1,5 @@
 {
-  "version": "1.9",
-  "apk": "https://github.com/ajeet0918/sonora/raw/main/Sonora-v1.9.apk",
-  "notes": "Offline downloads, real lock-screen and notification controls, signed release builds and one-command releases."
+  "version": "1.10",
+  "apk": "https://github.com/ajeet0918/sonora/raw/main/Sonora-v1.10.apk",
+  "notes": "Fixes relaunching after the app is closed in the background — the embedded server now starts with the player service."
 }

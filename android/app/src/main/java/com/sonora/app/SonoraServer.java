@@ -33,11 +33,25 @@ public class SonoraServer extends NanoHTTPD {
     static final int PORT = 8569;
     private static final String SAAVN = "https://www.jiosaavn.com/api.php";
     private static final String ITUNES = "https://itunes.apple.com";
+    private static SonoraServer shared;
     private final AssetManager assets;
 
     SonoraServer(AssetManager assets) {
         super(PORT);
         this.assets = assets;
+    }
+
+    static synchronized SonoraServer ensureStarted(AssetManager assets) {
+        if (shared == null) {
+            SonoraServer s = new SonoraServer(assets);
+            try {
+                s.start();
+            } catch (java.io.IOException e) {
+                throw new RuntimeException("Sonora server failed to start", e);
+            }
+            shared = s;
+        }
+        return shared;
     }
 
     @Override

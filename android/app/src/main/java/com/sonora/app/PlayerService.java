@@ -134,6 +134,7 @@ public class PlayerService extends Service {
     public void onCreate() {
         super.onCreate();
         inst = this;
+        SonoraServer.ensureStarted(getApplicationContext().getAssets());
         ensure(this);
         nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
         if (Build.VERSION.SDK_INT >= 26) {
