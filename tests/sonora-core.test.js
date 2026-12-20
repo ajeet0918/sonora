@@ -5,6 +5,7 @@ const {
   artistKey, splitArtists, artistMatches, isArtistSaved, toggleSavedArtist, formatClock,
   dedupeSections, SLEEP_PRESETS, formatDuration, sleepCountdown, stopsAfterCurrent, DEDUPE_TOLERANCE_S,
   SEED_SHELVES, shelfKey, POD_SEED_SEARCHES, dedupeShows, pickSeededShows, mapPodcastShows, parsePodcastFeed, isSafeFeedUrl, podcastEpisodeSong,
+  queueMove, queueRemove, queuePlayNext, isNewerVersion, EQ_BANDS, EQ_PRESETS, normalizeEqBands,
 } = require('../web/sonora-core.js');
 
 test('splitArtists breaks credits only at whole separator words', () => {
@@ -432,4 +433,71 @@ test('podcastEpisodeSong credits an episode to its show', () => {
 test('isSafeFeedUrl keeps the loopback exception out of production defaults', () => {
   assert.equal(isSafeFeedUrl('http://127.0.0.1:9/x.xml'), false);
   assert.equal(isSafeFeedUrl('http://127.0.0.1:9/x.xml', { allowLoopback: true }), true);
+});
+
+/* ---------- queue editing ---------- */
+
+test('queueMove drags a later track earlier and keeps the current row selected', () => {
+  const r = queueMove(['a', 'b', 'c', 'd'], 0, 3, 1);
+  assert.deepEqual(r.q, ['a', 'd', 'b', 'c']);
+  assert.equal(r.i, 0);
+});
+
+test('queueMove keeps following the current song when it itself moves', () => {
+  const r = queueMove(['a', 'b', 'c'], 1, 1, 0);
+  assert.deepEqual(r.q, ['b', 'a', 'c']);
+  assert.equal(r.i, 0, 'the playback pointer must travel with the song, not land on its old slot');
+});
+
+test('queueMove shifts the pointer when other tracks cross it and clamps targets', () => {
+  const r = queueMove(['a', 'b', 'c'], 2, 0, 1);
+  assert.deepEqual(r.q, ['b', 'a', 'c']);
+  assert.equal(r.i, 2);
+  assert.deepEqual(queueMove(['a', 'b'], 0, 0, 99).q, ['b', 'a']);
+});
+
+test('queueRemove re-points the player after deleting tracks', () => {
+  assert.deepEqual(queueRemove(['a', 'b', 'c'], 1, 0), { q: ['b', 'c'], i: 0 });
+  assert.deepEqual(queueRemove(['a', 'b', 'c'], 0, 2), { q: ['a', 'b'], i: 0 });
+  const mid = queueRemove(['a', 'b', 'c'], 1, 1);
+  assert.deepEqual(mid, { q: ['a', 'c'], i: 1 }, 'removing the current song advances to what follows');
+  const last = queueRemove(['a', 'b'], 1, 1);
+  assert.deepEqual(last, { q: ['a'], i: 0 }, 'removing the last track falls back, never past the end');
+  assert.deepEqual(queueRemove(['a'], 0, 0), { q: [], i: -1 });
+});
+
+test('queuePlayNext parks a queued track right after the current one', () => {
+  const r = queuePlayNext(['a', 'b', 'c', 'd'], 0, 3);
+  assert.deepEqual(r.q, ['a', 'd', 'b', 'c']);
+  assert.equal(r.i, 0);
+});
+
+/* ---------- update check ---------- */
+
+test('isNewerVersion compares dotted numbers, not strings', () => {
+  assert.equal(isNewerVersion('1.8', '1.9'), true);
+  assert.equal(isNewerVersion('1.9', '1.10'), true);
+  assert.equal(isNewerVersion('1.8', '1.8'), false);
+  assert.equal(isNewerVersion('2.0', '1.9'), false);
+  assert.equal(isNewerVersion('1.8', 'v1.9'), true);
+  assert.equal(isNewerVersion('1.8', ''), false);
+  assert.equal(isNewerVersion('1.8', 'garbage'), false);
+});
+
+/* ---------- equalizer ---------- */
+
+test('EQ presets are five-band gain maps over the declared centres', () => {
+  assert.equal(EQ_BANDS.length, 5);
+  assert.deepEqual(EQ_BANDS, [60, 230, 910, 3600, 14000]);
+  for (const [name, bands] of Object.entries(EQ_PRESETS)) {
+    assert.equal(bands.length, 5, `${name} must cover every band`);
+    for (const g of bands) assert.ok(g >= -12 && g <= 12, `${name} gain ${g} outside ±12 dB`);
+  }
+  assert.deepEqual(EQ_PRESETS.Flat, [0, 0, 0, 0, 0]);
+});
+
+test('normalizeEqBands sanitises stored gains to five clamped numbers', () => {
+  assert.deepEqual(normalizeEqBands(null), [0, 0, 0, 0, 0]);
+  assert.deepEqual(normalizeEqBands([3, 'x', 30, -40, 7, 9]), [3, 0, 12, -12, 7]);
+  assert.deepEqual(normalizeEqBands('nope'), [0, 0, 0, 0, 0]);
 });
