@@ -14,7 +14,13 @@ const {
   parseSleepMinutes, fadeWindowMs, sleepFadeVolume,
   SLEEP_PRESETS, formatDuration, sleepCountdown, stopsAfterCurrent,
   SEED_SHELVES, shelfKey, POD_SEED_SEARCHES, dedupeShows, pickSeededShows, mapPodcastShows, parsePodcastFeed, podcastEpisodeSong,
+  queueMove, queueRemove, queuePlayNext, isNewerVersion, EQ_BANDS, EQ_PRESETS, normalizeEqBands,
 } = window.SonoraCore;
+
+// Bumped with every release; version.json on the repo is what the app compares
+// against, so this constant and that file are the whole update channel.
+const APP_VERSION = '1.8';
+const UPDATE_URL = 'https://raw.githubusercontent.com/ajeet0918/sonora/main/version.json';
 
 // A truncated or hand-corrupted value (quota eviction mid-write on Android)
 // must degrade to defaults: one bad read otherwise throws at module top level
@@ -42,10 +48,66 @@ const state = {
 };
 
 const audio = $('#audio');
+let resumePos = 0;
+
+/* ---------- equalizer ----------
+   A five-biquad WebAudio chain taps the shared <audio> element. Chrome only
+   routes the element through the graph while the chain actually reaches the
+   destination, so disconnecting the last edge puts playback back on the
+   direct path — that is the bypass, and also what protects cross-origin
+   podcast files, which a graph must silence if CORS has not cleared them. */
+let eq = null;
+function buildEqGraph() {
+  if (eq) { if (eq.ctx.state === 'suspended') eq.ctx.resume().catch(() => {}); return eq; }
+  const Ctx = window.AudioContext || window.webkitAudioContext;
+  if (!Ctx) return null;
+  try {
+    const ctx = new Ctx();
+    const src = ctx.createMediaElementSource(audio);
+    const kinds = ['lowshelf', 'peaking', 'peaking', 'peaking', 'highshelf'];
+    const filters = EQ_BANDS.map((f, i) => {
+      const b = ctx.createBiquadFilter();
+      b.type = kinds[i];
+      b.frequency.value = f;
+      b.Q.value = 0.8;
+      return b;
+    });
+    filters.reduce((a, b) => { a.connect(b); return b; });
+    eq = { ctx, src, filters, routed: false };
+  } catch { eq = null; }
+  return eq;
+}
+function applyEqBands() {
+  if (eq) eq.filters.forEach((f, i) => { f.gain.value = prefs.eq.bands[i]; });
+}
+function setEqRouted(sameOrigin) {
+  if (!eq) return;
+  const want = !!(prefs.eq.on && sameOrigin);
+  if (want === eq.routed) return;
+  eq.routed = want;
+  const last = eq.filters[4];
+  try { last.disconnect(eq.ctx.destination); } catch {}
+  if (want) {
+    applyEqBands();
+    last.connect(eq.ctx.destination);
+    if (eq.ctx.state === 'suspended') eq.ctx.resume().catch(() => {});
+  }
+}
+// An AudioContext may only start from a user gesture, and the boot-time cue
+// is not one: build lazily on the first tap whenever the EQ is meant to be on.
+function ensureEqGraph() {
+  if (!prefs.eq.on) return;
+  if (!buildEqGraph()) { toast('Equalizer is not available in this browser'); return; }
+  setEqRouted(!(state.queue[state.index] || {}).ext);
+}
+document.addEventListener('pointerdown', ensureEqGraph, { once: true });
 
 const prefs = Object.assign(
-  { autoScroll: true, xfade: 0, sleepMode: 'off', sleepEnd: 0, sleepMs: 0 },
+  { autoScroll: true, xfade: 0, sleepMode: 'off', sleepEnd: 0, sleepMs: 0,
+    eq: { on: false, bands: [0, 0, 0, 0, 0] } },
   readJSON('sonora.prefs', {}));
+prefs.eq = Object.assign({ on: false, bands: [0, 0, 0, 0, 0] }, prefs.eq && typeof prefs.eq === 'object' ? prefs.eq : {});
+prefs.eq.bands = normalizeEqBands(prefs.eq.bands);
 function savePrefs() { try { localStorage.setItem('sonora.prefs', JSON.stringify(prefs)); } catch {} }
 
 /* ---------- helpers ---------- */
@@ -170,13 +232,17 @@ function streamURL(s) {
   return `${BASE}/api/stream/${s.id}?e=${encodeURIComponent(s.enc || '')}`
     + `&t=${encodeURIComponent(s.title)}&a=${encodeURIComponent(s.artist)}`;
 }
-function loadCurrent() {
+function loadCurrent(cue) {
   const s = state.queue[state.index];
   if (!s) return;
   xfadeFired = false;
   audio.volume = 0.9;
   audio.src = streamURL(s);
-  audio.play().catch(() => {});
+  // A boot cue restores the last session paused, at position: the row and the
+  // elapsed time come back, but making noise stays the user's first tap.
+  resumePos = cue ? (Number(s.resumePos) || 0) : 0;
+  if (!cue) audio.play().catch(() => {});
+  setEqRouted(!s.ext);
   $('#p-title').textContent = s.title;
   $('#p-artist').textContent = s.artist;
   $('#fs-title').textContent = s.title;
@@ -194,7 +260,7 @@ function loadCurrent() {
   }
   renderQueue();
   markPlayingRow();
-  writeCache('sonora-queue', { q: state.queue, i: state.index });
+  writeCache('sonora-queue', { q: state.queue, i: state.index, pos: cue ? resumePos : 0 });
   nativeMedia({ ev: 'meta', title: s.title, artist: s.artist, art: s.art, dur: (s.duration || 0) * 1000 });
 }
 window.mediaCmd = c => {
@@ -231,7 +297,18 @@ function prev() {
 }
 
 audio.addEventListener('play', () => { state.playing = true; syncPlayIcons(); nativeMedia({ ev: 'state', playing: true }); });
-audio.addEventListener('pause', () => { state.playing = false; syncPlayIcons(); nativeMedia({ ev: 'state', playing: false }); });
+audio.addEventListener('pause', () => { state.playing = false; syncPlayIcons(); nativeMedia({ ev: 'state', playing: false }); saveQueuePos(); });
+audio.addEventListener('loadedmetadata', () => {
+  // Seek once the duration is known: a restored mid-song position lands the
+  // player where the user left it before the first play.
+  if (resumePos > 1 && isFinite(audio.duration) && audio.duration > resumePos + 1) audio.currentTime = resumePos;
+  resumePos = 0;
+});
+let lastPosWrite = 0;
+function saveQueuePos() {
+  lastPosWrite = Date.now();
+  writeCache('sonora-queue', { q: state.queue, i: state.index, pos: audio.currentTime || 0 });
+}
 audio.addEventListener('ended', () => {
   const st = sleepState();
   if (!stopsAfterCurrent(st, state.index >= state.queue.length - 1)) return next(false);
@@ -254,6 +331,7 @@ audio.addEventListener('timeupdate', () => {
   $('#progress-fill').style.width = $('#progress-fill-fs').style.width = `${p * 100}%`;
   $('#t-cur').textContent = $('#t-cur-fs').textContent = fmt(audio.currentTime);
   $('#t-dur').textContent = $('#t-dur-fs').textContent = fmt(audio.duration);
+  if (!audio.paused && Date.now() - lastPosWrite > 5000) saveQueuePos();
   if (prefs.xfade && audio.duration && !xfadeFired && !audio.paused
       && audio.duration - audio.currentTime <= prefs.xfade + 0.4
       && state.index < state.queue.length - 1) {
@@ -1019,9 +1097,56 @@ function renderQueue() {
       <img src="${esc(s.art)}" alt="">
       <div style="min-width:0"><div class="tt">${esc(s.title)}</div><div class="ta">${esc(s.artist)}</div></div>
       <span class="dur">${fmt(s.duration)}</span>
+      <button class="icon-btn sm act-qmenu" title="Queue options" aria-label="Queue options for ${esc(s.title)}">⋮</button>
     </div>`).join('') || '<div class="empty">Queue is empty</div>';
   $('#queue-list').querySelectorAll('.track').forEach(el =>
-    el.addEventListener('click', () => { state.index = +el.dataset.q; loadCurrent(); }));
+    el.addEventListener('click', e => {
+      const i = +el.dataset.q;
+      if (e.target.closest('.act-qmenu')) return openQueueMenu(e.target.closest('.act-qmenu'), i);
+      state.index = i; loadCurrent();
+    }));
+}
+function openQueueMenu(btn, i) {
+  closeMenus();
+  const menu = document.createElement('div');
+  menu.className = 'menu';
+  const isCur = i === state.index;
+  menu.innerHTML = [
+    isCur ? '' : '<button data-q="play">▶ Play now</button>',
+    isCur ? '' : '<button data-q="next">⇥ Play next</button>',
+    i > 0 ? '<button data-q="up">↑ Move up</button>' : '',
+    i < state.queue.length - 1 ? '<button data-q="down">↓ Move down</button>' : '',
+    '<button data-q="del">✕ Remove from queue</button>',
+  ].join('');
+  const wrap = document.createElement('div');
+  wrap.className = 'menu-wrap';
+  wrap.style.position = 'fixed';
+  wrap.style.left = Math.max(8, Math.min(innerWidth - 230, btn.getBoundingClientRect().left)) + 'px';
+  wrap.style.top = Math.min(btn.getBoundingClientRect().bottom + 4, innerHeight - 250) + 'px';
+  wrap.appendChild(menu);
+  document.body.appendChild(wrap);
+  menu.addEventListener('click', e => {
+    const op = e.target.dataset?.q;
+    if (!op) return;
+    closeMenus();
+    if (op === 'play') { state.index = i; loadCurrent(); return; }
+    let r;
+    if (op === 'next') r = queuePlayNext(state.queue, state.index, i);
+    else if (op === 'up') r = queueMove(state.queue, state.index, i, i - 1);
+    else if (op === 'down') r = queueMove(state.queue, state.index, i, i + 1);
+    else if (op === 'del') r = queueRemove(state.queue, state.index, i);
+    if (!r) return;
+    const droppedCurrent = op === 'del' && i === state.index;
+    state.queue = r.q; state.index = r.i;
+    if (droppedCurrent) {
+      if (state.queue.length) loadCurrent();
+      else { audio.pause(); renderQueue(); return; }
+    } else {
+      writeCache('sonora-queue', { q: state.queue, i: state.index, pos: audio.currentTime || 0 });
+      renderQueue();
+    }
+    if (op === 'next') toast('Playing next');
+  });
 }
 $('#btn-queue').addEventListener('click', () => $('#queue-panel').classList.toggle('open'));
 $('#queue-close').addEventListener('click', () => $('#queue-panel').classList.remove('open'));
@@ -1287,6 +1412,21 @@ function showSettings() {
         </div>
       </div>
       <div class="set-sec">
+        <div class="set-head">Equalizer</div>
+        <div class="set-row">
+          <div><b>Enable equalizer</b><small>Applies to streamed music; podcast episodes play untouched</small></div>
+          <button class="switch${prefs.eq.on ? ' on' : ''}" id="set-eq" aria-label="Toggle"></button>
+        </div>
+        <div id="eq-grid"${prefs.eq.on ? '' : ' style="display:none"'}>
+          <div class="chips">
+            ${Object.keys(EQ_PRESETS).map(n => `<button class="chip eq-preset${isSameBands(EQ_PRESETS[n]) ? ' active' : ''}" data-preset="${esc(n)}">${esc(n)}</button>`).join('')}
+          </div>
+          <div class="eq-rows">
+            ${EQ_BANDS.map((f, i) => `<div class="eq-row"><small>${f >= 1000 ? f / 1000 + 'k' : f}Hz</small><input type="range" min="-12" max="12" step="1" value="${prefs.eq.bands[i]}" data-band="${i}" aria-label="${f} hertz gain"><b class="eq-val">${bandLabel(prefs.eq.bands[i])}</b></div>`).join('')}
+          </div>
+        </div>
+      </div>
+      <div class="set-sec">
         <div class="set-head">Sleep timer</div>
         <div class="set-row" id="sleep-status"><div><b id="sleep-label">${sleepTitle(st)}</b><small id="sleep-sub">${sleepSub(st)}</small></div><span class="sleep-count" id="sleep-count">${sleepCountText(st)}</span></div>
         <button class="ghost-btn sleep-open" id="set-sleep-open">${st.running ? 'Change timer' : 'Set a sleep timer'}</button>
@@ -1300,7 +1440,8 @@ function showSettings() {
       </div>
       <div class="set-sec">
         <div class="set-head">About</div>
-        <div class="set-row"><div><b>Sonora</b><small>v1.7 · JioSaavn + YouTube streams · works offline-friendly with cached mixes</small></div><img src="logo.png" class="set-logo" alt=""></div>
+        <div class="set-row"><div><b>Sonora</b><small>v${APP_VERSION} · JioSaavn + YouTube streams · works offline-friendly with cached mixes</small></div><img src="logo.png" class="set-logo" alt=""></div>
+        <div class="set-row"><div><b>Updates</b><small>Sonora checks the GitHub repo once per version — no server, no account</small></div><button class="ghost-btn" id="set-check">Check now</button></div>
       </div>
     </div>`;
   $('#set-xfade').addEventListener('input', e => {
@@ -1317,6 +1458,68 @@ function showSettings() {
     Object.keys(localStorage).filter(k => k.startsWith('sonora-')).forEach(k => localStorage.removeItem(k));
     toast('Caches cleared');
   });
+  $('#set-eq').addEventListener('click', e => {
+    prefs.eq.on = !prefs.eq.on; savePrefs();
+    e.currentTarget.classList.toggle('on', prefs.eq.on);
+    $('#eq-grid').style.display = prefs.eq.on ? '' : 'none';
+    if (prefs.eq.on) ensureEqGraph(); else setEqRouted(false);
+  });
+  $('#eq-grid').querySelectorAll('input[data-band]').forEach(inp => inp.addEventListener('input', ev => {
+    const i = +ev.target.dataset.band;
+    prefs.eq.bands[i] = +ev.target.value; savePrefs();
+    ev.target.parentElement.querySelector('.eq-val').textContent = bandLabel(prefs.eq.bands[i]);
+    markPresetActive();
+    applyEqBands();
+  }));
+  $('#eq-grid').querySelectorAll('.eq-preset').forEach(btn => btn.addEventListener('click', ev => {
+    const bands = EQ_PRESETS[ev.currentTarget.dataset.preset];
+    if (!bands) return;
+    prefs.eq.bands = bands.slice(); savePrefs();
+    $('#eq-grid').querySelectorAll('input[data-band]').forEach(inp => {
+      inp.value = prefs.eq.bands[+inp.dataset.band];
+      inp.parentElement.querySelector('.eq-val').textContent = bandLabel(prefs.eq.bands[+inp.dataset.band]);
+    });
+    markPresetActive();
+    applyEqBands();
+  }));
+  $('#set-check').addEventListener('click', () => checkUpdate(true));
+}
+function isSameBands(b) { return b.length === prefs.eq.bands.length && b.every((v, i) => v === prefs.eq.bands[i]); }
+function markPresetActive() {
+  document.querySelectorAll('.eq-preset').forEach(btn =>
+    btn.classList.toggle('active', isSameBands(EQ_PRESETS[btn.dataset.preset] || [])));
+}
+function bandLabel(v) { return (v > 0 ? '+' : '') + v; }
+
+/* ---------- update check ----------
+   The repo itself is the release feed: one small JSON on GitHub, compared to
+   the bundled APP_VERSION. No database, no backend of our own. */
+async function checkUpdate(manual) {
+  try {
+    const ctl = new AbortController();
+    const t = setTimeout(() => ctl.abort(), 6000);
+    const r = await fetch(UPDATE_URL, { cache: 'no-store', signal: ctl.signal });
+    clearTimeout(t);
+    if (!r.ok) throw new Error(String(r.status));
+    const info = await r.json();
+    if (!isNewerVersion(APP_VERSION, info.version)) {
+      if (manual) toast(`You're on the latest (v${APP_VERSION})`);
+      return false;
+    }
+    if (!manual && prefs.updateSeen === info.version) return false;
+    prefs.updateSeen = info.version; savePrefs();
+    toast(`Sonora v${info.version} is out!`);
+    nativeMedia({
+      ev: 'update',
+      title: `Sonora v${info.version} is available`,
+      body: info.notes || 'Tap to download the new version',
+      url: info.apk || 'https://github.com/ajeet0918/sonora',
+    });
+    return true;
+  } catch {
+    if (manual) toast('Could not reach GitHub right now');
+    return false;
+  }
 }
 let sleepTick;
 const SLEEP_MAX_MINUTES = 600;
@@ -1497,6 +1700,10 @@ if (q0) {
   if (savedQ && savedQ.q && savedQ.q.length) {
     state.queue = savedQ.q;
     state.index = Math.min(savedQ.i, savedQ.q.length - 1);
-    loadCurrent();
+    const cur = state.queue[state.index];
+    if (cur && Number(savedQ.pos) > 1) cur.resumePos = Number(savedQ.pos);
+    loadCurrent(true);
   }
 }
+addEventListener('pagehide', () => { if (state.queue.length && state.index >= 0) saveQueuePos(); });
+setTimeout(() => checkUpdate(false), 4000);

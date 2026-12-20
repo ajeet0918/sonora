@@ -363,11 +363,82 @@
     };
   }
 
+  /* ---------- queue editing ---------- */
+
+  // Pure edits so both the UI and the tests exercise one rule set: every move
+  // returns the queue plus where the playback pointer ended up.
+  function queueMove(q, cur, from, to) {
+    if (!Array.isArray(q) || from < 0 || from >= q.length) return { q: q || [], i: cur };
+    const rest = q.slice();
+    rest.splice(from, 1);
+    const t = Math.min(Math.max(to, 0), rest.length);
+    rest.splice(t, 0, q[from]);
+    let i = cur;
+    if (cur === from) i = t;
+    else {
+      if (cur > from) i--;
+      if (i >= t) i++;
+    }
+    return { q: rest, i };
+  }
+
+  function queueRemove(q, cur, idx) {
+    if (!Array.isArray(q) || idx < 0 || idx >= q.length) return { q: q || [], i: cur };
+    const rest = q.slice(0, idx).concat(q.slice(idx + 1));
+    if (!rest.length) return { q: [], i: -1 };
+    const i = cur === idx ? Math.min(idx, rest.length - 1) : cur > idx ? cur - 1 : cur;
+    return { q: rest, i };
+  }
+
+  function queuePlayNext(q, cur, idx) {
+    if (idx === cur) return { q, i: cur };
+    return queueMove(q, cur, idx, cur + 1);
+  }
+
+  /* ---------- update check ---------- */
+
+  // "1.9" vs "1.10" must compare per dotted number; string compare ships the
+  // nag forever. Returns true only when latest is strictly ahead.
+  function isNewerVersion(current, latest) {
+    const parse = v => String(v || '').trim().replace(/^v/i, '').split('.').map(Number);
+    const a = parse(current), b = parse(latest);
+    if (b.some(n => !Number.isFinite(n))) return false;
+    for (let i = 0; i < Math.max(a.length, b.length); i++) {
+      const x = Number.isFinite(a[i]) ? a[i] : 0, y = b[i] || 0;
+      if (y > x) return true;
+      if (y < x) return false;
+    }
+    return false;
+  }
+
+  /* ---------- equalizer ---------- */
+
+  const EQ_BANDS = [60, 230, 910, 3600, 14000];
+  const EQ_PRESETS = {
+    Flat: [0, 0, 0, 0, 0],
+    'Bass boost': [9, 6, 2, 0, 0],
+    Vocal: [-2, 1, 4, 4, 1],
+    Treble: [0, 0, 2, 6, 9],
+    Rock: [5, 3, 0, 3, 5],
+  };
+  // Stored prefs are untrusted (quota corruption, hand edits): always five
+  // finite gains inside the ±12 dB the biquad chain is voiced for.
+  function normalizeEqBands(raw) {
+    const out = [0, 0, 0, 0, 0];
+    if (!Array.isArray(raw)) return out;
+    for (let i = 0; i < 5; i++) {
+      const v = Number(raw[i]);
+      out[i] = Number.isFinite(v) ? Math.min(12, Math.max(-12, v)) : 0;
+    }
+    return out;
+  }
+
   return {
     normalizeText, isSameRecording, dedupeSongs, progressRatio,
     artistKey, splitArtists, artistMatches, isArtistSaved, toggleSavedArtist, formatClock,
     parseSleepMinutes, fadeWindowMs, sleepFadeVolume,
     dedupeSections, SLEEP_PRESETS, formatDuration, sleepCountdown, stopsAfterCurrent, DEDUPE_TOLERANCE_S,
     SEED_SHELVES, shelfKey, POD_SEED_SEARCHES, dedupeShows, pickSeededShows, mapPodcastShows, parsePodcastFeed, isSafeFeedUrl, podcastEpisodeSong,
+    queueMove, queueRemove, queuePlayNext, isNewerVersion, EQ_BANDS, EQ_PRESETS, normalizeEqBands,
   };
 });

@@ -629,3 +629,13 @@ input[type=range]::-webkit-slider-thumb { -webkit-appearance: none; width: 12px;
 .pod-card .pod-cnt { position: absolute; top: 8px; left: 8px; padding: 3px 8px; border-radius: 999px; background: rgba(0,0,0,.62); backdrop-filter: blur(6px); color: #fff; font-size: 11px; font-weight: 600; letter-spacing: .3px; }
 .pod-fallback { display: grid; place-items: center; aspect-ratio: 1; border-radius: 12px; background: var(--grad); font-size: 30px; }
 .ext-link { display: inline-block; margin-top: 10px; color: var(--hot); }
+
+/* queue row menu + equalizer + version rows */
+.act-qmenu { font-size: 20px; line-height: 1; padding: 2px 6px; flex: none; }
+.chip.active { color: #fff; border-color: var(--hot); background: rgba(255, 77, 141, .2); }
+#eq-grid { padding: 2px 14px 14px; }
+.eq-rows { display: flex; flex-direction: column; gap: 12px; margin: 16px 2px 2px; }
+.eq-row { display: grid; grid-template-columns: 46px 1fr 42px; align-items: center; gap: 12px; }
+.eq-row small { color: var(--muted); font-size: 12px; }
+.eq-row input[type="range"] { width: 100%; }
+.eq-val { font-size: 12.5px; text-align: right; font-variant-numeric: tabular-nums; }

@@ -94,6 +94,10 @@ public class PlayerService extends Service {
                 } else if ("state".equals(ev)) {
                     s.playing = o.optBoolean("playing");
                     s.refresh();
+                } else if ("update".equals(ev)) {
+                    s.notifyUpdate(o.optString("title", "Sonora update"),
+                            o.optString("body", ""),
+                            o.optString("url", "https://github.com/ajeet0918/sonora"));
                 }
             } catch (Exception ignored) { }
         }
@@ -180,6 +184,18 @@ public class PlayerService extends Service {
                 .setState(playing ? PlaybackState.STATE_PLAYING : PlaybackState.STATE_PAUSED, pos, 1f)
                 .build());
         nm.notify(NOTIF_ID, base().build());
+    }
+
+    private void notifyUpdate(String ttl, String body, String url) {
+        Intent i = new Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url))
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        PendingIntent pi = PendingIntent.getActivity(this, 200, i, PendingIntent.FLAG_IMMUTABLE);
+        Notification.Builder b = Build.VERSION.SDK_INT >= 26
+                ? new Notification.Builder(this, "sonora") : new Notification.Builder(this);
+        b.setContentTitle(ttl).setContentText(body)
+                .setSmallIcon(android.R.drawable.stat_sys_download_done)
+                .setContentIntent(pi).setAutoCancel(true);
+        try { nm.notify(NOTIF_ID + 1, b.build()); } catch (Exception ignored) { }
     }
 
     @Override
